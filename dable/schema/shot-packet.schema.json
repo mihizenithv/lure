@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dable/shot-packet.schema.json",
+  "title": "Dable shot packet",
+  "description": "One film's plan: world, people, light and shots. Metres, Z up, degrees counter-clockwise from +X. The web app normalises every packet to this shape before solving; unknown values fall back to defaults.",
+  "type": "object",
+  "required": ["world", "shots"],
+  "properties": {
+    "dable": {"const": "1.0"},
+    "project": {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string"}, "logline": {"type": "string"},
+        "fps": {"type": "number", "default": 24},
+        "aspect": {"enum": ["16:9", "2.39:1", "1.85:1", "4:3", "1:1", "9:16"], "default": "2.39:1"},
+        "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+        "frames_4n1": {"type": "boolean", "description": "round shot lengths to 4n+1 frames (Wan-style video models)"}
+      }
+    },
+    "world": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "time_of_day": {"enum": ["dawn", "morning", "noon", "afternoon", "golden", "dusk", "night", "interior", "overcast"]},
+        "sun_azimuth": {"type": "number"},
+        "sky_color": {"$ref": "#/$defs/hex"},
+        "ground": {"type": "object", "properties": {"size": {"$ref": "#/$defs/vec2"}, "color": {"$ref": "#/$defs/hex"}}},
+        "objects": {"type": "array", "items": {"$ref": "#/$defs/object"}},
+        "characters": {"type": "array", "items": {"$ref": "#/$defs/character"}}
+      }
+    },
+    "light": {
+      "type": "object",
+      "properties": {
+        "mood": {"enum": ["high_key", "natural", "low_key", "noir", "silhouette"]},
+        "subject": {"type": "string", "description": "character id the key is placed around"},
+        "key_azimuth": {"type": "number", "description": "degrees from the subject's facing; + is the subject's own left"},
+        "key_elevation": {"type": "number"}, "key_temp": {"type": "number", "description": "kelvin"},
+        "key_power": {"type": "number", "description": "watts (Blender area light)"},
+        "rim": {"type": "boolean"}, "rim_temp": {"type": "number"}, "fill_temp": {"type": "number"}
+      }
+    },
+    "shots": {"type": "array", "items": {"$ref": "#/$defs/shot"}},
+    "_dable": {
+      "type": "object",
+      "description": "editor state: who set each field ('you' = locked, 'ai' = Claude's proposal), the script, interview depth",
+      "properties": {"origin": {"type": "object", "additionalProperties": {"enum": ["you", "ai"]}}, "script": {"type": "string"}, "depth": {"type": "integer"}}
+    }
+  },
+  "$defs": {
+    "hex": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+    "vec2": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "vec3": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3},
+    "object": {
+      "type": "object", "required": ["id"],
+      "properties": {
+        "id": {"type": "string"}, "name": {"type": "string"},
+        "kind": {"enum": ["box", "wall", "building", "crate", "cylinder", "pillar", "tank", "sphere", "boulder", "table", "chair", "sofa", "bed", "door", "window", "tree", "lamp", "car", "stairs", "plane", "rug"]},
+        "size": {"$ref": "#/$defs/vec3"}, "position": {"$ref": "#/$defs/vec3", "description": "footprint centre on the floor"},
+        "rotation": {"type": "number"}, "color": {"$ref": "#/$defs/hex"},
+        "asset": {
+          "type": "object", "description": "real model that replaces the greybox, fitted to size",
+          "properties": {
+            "file": {"type": "string", "description": "glb/gltf/fbx/obj/ply/stl/usd, relative to the packet or script"},
+            "polyhaven": {"type": "string", "description": "Poly Haven model id, downloaded on build"},
+            "res": {"type": "string", "default": "1k"},
+            "fit": {"enum": ["contain", "height", "none"], "default": "contain"},
+            "scale": {"type": "number", "description": "used with fit none"},
+            "yaw": {"type": "number", "description": "extra turn if the model's front is not +Y"}
+          }
+        }
+      }
+    },
+    "character": {
+      "type": "object", "required": ["id"],
+      "properties": {
+        "id": {"type": "string"}, "name": {"type": "string"}, "height": {"type": "number"},
+        "position": {"$ref": "#/$defs/vec3"}, "facing": {"type": "number"},
+        "pose": {"enum": ["stand", "walk", "sit", "kneel", "point", "reach", "arms_crossed", "lie"]},
+        "color": {"$ref": "#/$defs/hex"}
+      }
+    },
+    "shot": {
+      "type": "object", "required": ["id"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "action": {"type": "string"}, "intent": {"type": "string"},
+        "duration": {"type": "number"},
+        "framing": {"enum": ["single", "two_shot", "ots", "pov", "insert"]},
+        "subject": {"type": "string"}, "subject2": {"type": "string"},
+        "size": {"enum": ["EWS", "WS", "FS", "MWS", "COWBOY", "MS", "MCU", "CU", "ECU", "INSERT"]},
+        "elevation": {"enum": ["overhead", "high", "slight_high", "eye", "slight_low", "low", "worm"]},
+        "elevation_deg": {"type": "number"},
+        "level": {"enum": ["shoulder", "hip", "knee", "ground"], "description": "camera height by body level; overrides elevation"},
+        "azimuth": {"type": "number", "description": "where the camera stands around the subject; 0 front, + toward the subject's own left"},
+        "lens": {"type": "number", "description": "mm on a 36 mm sensor"}, "lens_locked": {"type": "boolean"},
+        "screen": {"$ref": "#/$defs/vec2", "description": "where the subject's eyes sit, 0..1 from the top-left"},
+        "dutch": {"type": "number"}, "side": {"enum": [1, -1]},
+        "move": {"type": "object", "properties": {"type": {"enum": ["static", "push_in", "pull_out", "dolly_zoom", "truck_left", "truck_right", "pan_left", "pan_right", "tilt_up", "tilt_down", "crane_up", "crane_down", "orbit_left", "orbit_right", "handheld"]}, "amount": {"type": "number", "minimum": 0, "maximum": 1}}},
+        "focus": {"type": "object", "properties": {"dof": {"type": "boolean"}, "fstop": {"type": "number"}}}
+      }
+    }
+  }
+}
