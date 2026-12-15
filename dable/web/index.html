@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dable</title>
+<meta name="description" content="Dable: block a 3D film, pick shots by looking at them, lock what you chose, and export the Blender scene and AI-video prompts.">
+<meta name="claude:search" content="Dable film previz: story interview, blocking, camera solver, shot galleries, references, Blender export, AI video conformance">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/archivo@5.3.1/wdth.css">
+<link rel="stylesheet" href="dable.css">
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js" } }
+</script>
+<script src="solver.js"></script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <span class="wordmark">Dable</span>
+    <input id="projTitle" class="title-input" aria-label="Film title" spellcheck="false">
+  </div>
+  <nav class="rail" id="rail" aria-label="Stages"></nav>
+  <div class="bar-right">
+    <span class="hud" id="hud" title="How long things take on this device"></span>
+  </div>
+</header>
+
+<main class="desk">
+  <aside class="strip" aria-label="Shots">
+    <div class="strip-head">
+      <span>Shots</span>
+      <button class="mini" id="addShot" title="Add a shot">+ Shot</button>
+    </div>
+    <ol id="shotList" class="shot-list"></ol>
+  </aside>
+
+  <section class="stage-center">
+    <div class="viewport-wrap" id="vfWrap">
+      <div class="viewport" id="viewport">
+        <canvas id="vf"></canvas>
+        <svg id="overlay" class="overlay" aria-hidden="true"></svg>
+        <div class="slate" id="slate"></div>
+      </div>
+      <div class="vf-controls">
+        <button class="mini" id="playBtn" title="Play the camera move">▶ Move</button>
+        <input type="range" id="scrub" min="0" max="1000" value="0" aria-label="Move position">
+        <label class="toggle"><input type="checkbox" id="flatToggle"> Flat light</label>
+        <label class="toggle"><input type="checkbox" id="guideToggle" checked> Guides</label>
+      </div>
+    </div>
+    <div class="plan-wrap">
+      <canvas id="plan" aria-label="Floor plan: drag people, props and the camera"></canvas>
+      <div class="plan-legend">Plan · drag people and props · drag the camera dot to move around the subject · drag a ring's tick to turn someone</div>
+    </div>
+  </section>
+
+  <aside class="inspector" id="inspector" aria-live="polite"></aside>
+</main>
+
+<div class="toast" id="toast" role="status"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
