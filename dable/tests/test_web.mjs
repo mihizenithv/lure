@@ -146,6 +146,7 @@ fs.writeFileSync(`${OUT}/kit.zip`, Buffer.from(kit.b64, 'base64'));
 ok(!!kit, `kit saved as ${kit.filename} (${Buffer.from(kit.b64, 'base64').length} bytes)`);
 const kitText = Buffer.from(kit.b64, 'base64').toString('latin1');
 ok(kitText.includes('camera_report.md') && kitText.includes('## S04'), 'kit includes camera_report.md with every shot');
+ok(kitText.includes('storyboard.png') && kitText.includes('\x89PNG'), 'kit includes storyboard.png');
 await page.click('button:has-text("This frame")');
 await page.waitForFunction(() => window.__saved.some(s => s.filename.endsWith('_frame.jpg')));
 const fr = (await page.evaluate(() => window.__saved)).find(s => s.filename.endsWith('_frame.jpg'));
@@ -196,6 +197,73 @@ await page.waitForSelector('.gallery .opt img');
 const hud = await page.textContent('#hud');
 console.log(`     solver: ${(lat * 1000).toFixed(1)} µs per shot; HUD: ${hud}`);
 fs.writeFileSync(`${OUT}/latency.txt`, `solver_us_per_shot=${(lat * 1000).toFixed(2)}\nhud=${hud}\n`);
+
+// ---------------- prototype 2: walks, Blender overrides, storyboard, animatic
+const ringAt = async () => page.evaluate(() => { const c = document.querySelector('#overlay circle.target'); return c ? [+c.getAttribute('cx'), +c.getAttribute('cy')] : null; });
+await page.click('#rail button:has-text("Story")');
+await page.click('summary:has-text("Start over or open a file")');
+await page.click('button:has-text("Example: The Last Stair")'); await page.click('button:has-text("Replace my plan")');
+await page.waitForFunction(() => document.querySelectorAll('#shotList li').length === 7);
+await page.click('#shotList li[data-id="S07"]');
+await page.waitForTimeout(200);
+ok((await page.textContent('#slate')).includes('walking'), 'S07 slate says Maya is walking');
+const ring0 = await ringAt(), img0 = await page.evaluate(() => document.querySelector('#vf').toDataURL('image/png').length);
+await page.$eval('#scrub', e => { e.value = 1000; e.dispatchEvent(new Event('input')); });
+await page.waitForTimeout(150);
+const ring1 = await ringAt();
+await page.screenshot({ path: `${OUT}/09_walk_end.png` });
+ok(ring0 && ring1 && Math.hypot(ring0[0] - ring1[0], ring0[1] - ring1[1]) < 1.5, `pan_with keeps walking Maya's mark on the same screen spot (t=0 ${ring0?.map(Math.round)}, t=1 ${ring1?.map(Math.round)})`);
+await page.waitForFunction(() => (JSON.parse(localStorage.getItem('dable:project')).packet.shots || []).some(s => s.id === 'S07' && s.blocking));
+const shift = await page.evaluate(() => { const D = globalThis.DableGeo, p = JSON.parse(localStorage.getItem('dable:project')).packet, s = p.shots.find(x => x.id === 'S07');
+  const a = D.cameraAt(D.solveShot(s, p), 0, s, p), b = D.cameraAt(D.solveShot(s, p), 1, s, p); let d = b.yaw - a.yaw; while (d > 180) d -= 360; while (d < -180) d += 360; return Math.abs(d); });
+ok(shift > 20, `the camera turned ${shift.toFixed(1)}° to follow her`);
+await page.$eval('#scrub', e => { e.value = 0; e.dispatchEvent(new Event('input')); });
+await page.click('#rail button:has-text("Blocking")');
+await page.locator('.row:has(label:text-is("Ravi")) button:has-text("Walks")').click();
+await page.waitForTimeout(1500);
+let p2 = await page.evaluate(() => JSON.parse(localStorage.getItem('dable:project')).packet);
+const b7 = p2.shots.find(s => s.id === 'S07').blocking || [];
+ok(b7.length === 2 && b7.some(b => b.char === 'ravi') && p2._dable.origin['shot:S07:blocking'] === 'you', 'Blocking stage: "Walks" adds Ravi to S07 and locks it');
+await page.screenshot({ path: `${OUT}/10_blocking_walks.png` });
+
+// a packet coming back from Blender with a hand-placed camera on S05
+const D = createRequire(import.meta.url)(path.join(WEB, 'solver.js'));
+const back = JSON.parse(fs.readFileSync(path.join(WEB, '..', 'examples', 'rooftop.packet.json'), 'utf8'));
+const s5 = back.shots.find(s => s.id === 'S05'), cam5 = D.solveShot(s5, back).start;
+s5.camera_override = { position: [cam5.position[0] + 0.3, cam5.position[1] - 0.1, cam5.position[2] + 0.12], quaternion: cam5.quaternion, lens: 60 };
+back._dable = { origin: { 'shot:S05:camera_override': 'you' }, script: '' };
+fs.writeFileSync(`${OUT}/from_blender.packet.json`, JSON.stringify(back));
+await page.click('#rail button:has-text("Story")');
+if (!(await page.isVisible('button:has-text("Open a packet")'))) await page.click('summary:has-text("Start over or open a file")');
+await page.setInputFiles('input[type=file][accept=".json,application/json"]', `${OUT}/from_blender.packet.json`);
+await page.waitForFunction(() => document.querySelectorAll('#shotList li').length === 7);
+await page.click('#shotList li[data-id="S05"]');
+await page.click('#rail button:has-text("Camera")');
+await page.waitForSelector('text=Camera set in Blender');
+const vfLens = await page.textContent('#slate');
+ok(vfLens.includes('60 mm') && vfLens.includes('set in Blender'), 'packet from Blender: S05 keeps the hand-placed 60 mm camera and says so');
+await page.screenshot({ path: `${OUT}/11_set_in_blender.png` });
+await page.click('button:has-text("Back to Dable’s solve")');
+await page.waitForTimeout(1500);
+p2 = await page.evaluate(() => JSON.parse(localStorage.getItem('dable:project')).packet);
+ok(!p2.shots.find(s => s.id === 'S05').camera_override && !(await page.isVisible('text=Camera set in Blender')), '"Back to Dable’s solve" drops the override');
+
+// storyboard and animatic
+await page.click('#rail button:has-text("Deliver")');
+const nSaved = (await page.evaluate(() => window.__saved.length));
+await page.click('button:has-text("Storyboard")');
+await page.waitForFunction(n => window.__saved.length > n && window.__saved.at(-1).filename.endsWith('_storyboard.png'), nSaved, { timeout: 20000 });
+const sb = (await page.evaluate(() => window.__saved.at(-1)));
+const sbBuf = Buffer.from(sb.b64, 'base64'); fs.writeFileSync(`${OUT}/storyboard.png`, sbBuf);
+const sbW = sbBuf.readUInt32BE(16), sbH = sbBuf.readUInt32BE(20);
+ok(sbBuf.subarray(1, 4).toString() === 'PNG' && sbW > 1400 && sbH > 900, `storyboard sheet saved (${sbW}×${sbH} px)`);
+const tA = Date.now();
+await page.click('button:has-text("Animatic")');
+await page.waitForSelector('[data-busy="animatic"]');
+await page.waitForFunction(() => window.__saved.at(-1).filename.endsWith('_animatic.webm'), null, { timeout: 90000 });
+const an = Buffer.from((await page.evaluate(() => window.__saved.at(-1))).b64, 'base64'); fs.writeFileSync(`${OUT}/animatic.webm`, an);
+const secs = (Date.now() - tA) / 1000;
+ok(an.readUInt32BE(0) === 0x1a45dfa3 && an.length > 20000 && secs > 24, `animatic recorded in real time: ${an.length} bytes of webm in ${secs.toFixed(1)} s (film is 25 s)`);
 
 // light theme
 await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; }); await page.waitForTimeout(200);

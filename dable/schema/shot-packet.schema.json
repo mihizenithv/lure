@@ -95,7 +95,29 @@
         "lens": {"type": "number", "description": "mm on a 36 mm sensor"}, "lens_locked": {"type": "boolean"},
         "screen": {"$ref": "#/$defs/vec2", "description": "where the subject's eyes sit, 0..1 from the top-left"},
         "dutch": {"type": "number"}, "side": {"enum": [1, -1]},
-        "move": {"type": "object", "properties": {"type": {"enum": ["static", "push_in", "pull_out", "dolly_zoom", "truck_left", "truck_right", "pan_left", "pan_right", "tilt_up", "tilt_down", "crane_up", "crane_down", "orbit_left", "orbit_right", "handheld"]}, "amount": {"type": "number", "minimum": 0, "maximum": 1}}},
+        "move": {"type": "object", "properties": {"type": {"enum": ["static", "push_in", "pull_out", "dolly_zoom", "truck_left", "truck_right", "pan_left", "pan_right", "tilt_up", "tilt_down", "crane_up", "crane_down", "orbit_left", "orbit_right", "handheld", "follow", "pan_with"], "description": "follow: camera travels with the subject; pan_with: camera stays and turns. Both keep the subject's eyes on screen every frame"}, "amount": {"type": "number", "minimum": 0, "maximum": 1}}},
+        "blocking": {
+          "type": "array", "maxItems": 12, "description": "who walks during this shot; everyone else stays on their mark",
+          "items": {
+            "type": "object", "required": ["char", "to"],
+            "properties": {
+              "char": {"type": "string", "description": "character id"},
+              "to": {"$ref": "#/$defs/vec3", "description": "where they end, metres"},
+              "facing": {"type": "number", "description": "facing at the end; default: toward where they walk"},
+              "from": {"$ref": "#/$defs/vec3", "description": "where they start; default: their mark"},
+              "from_facing": {"type": "number"}
+            }
+          }
+        },
+        "camera_override": {
+          "type": "object", "required": ["position", "quaternion"],
+          "description": "camera placed by hand in Blender (exported back); the solve keeps it until a camera field changes",
+          "properties": {
+            "position": {"$ref": "#/$defs/vec3"},
+            "quaternion": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "w, x, y, z; basis right, up, -forward"},
+            "lens": {"type": "number"}
+          }
+        },
         "focus": {"type": "object", "properties": {"dof": {"type": "boolean"}, "fstop": {"type": "number"}}}
       }
     }

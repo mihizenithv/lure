@@ -14,6 +14,11 @@ Three ways to use it
   3. Headless: blender -b -P dable_bridge.py -- packet.json --out renders/
                (or `python dable_bridge.py packet.json` with the bpy wheel)
 
+Back to Dable: move cameras, props or people in Blender, then
+File > Export > Dable shot packet (or `blender -b scene.blend -P
+dable_bridge.py -- --export-packet edited.json`). Moved cameras come back
+as camera_override, moved set pieces and people as new marks, all locked.
+
 The geometry (camera solver, mannequin, set pieces) is plain Python with
 no Blender imports, and mirrors dable/web/solver.js line for line so the
 browser viewfinder and the Blender camera agree. tests/test_parity.py
@@ -27,9 +32,9 @@ puts the camera 40 degrees toward the subject's left.
 bl_info = {
     "name": "Dable shot packet",
     "author": "Dable",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 2, 0),
-    "location": "File > Import > Dable shot packet",
+    "location": "File > Import / Export > Dable shot packet",
     "description": "Build a previz scene and control passes from a Dable shot packet",
     "category": "Import-Export",
 }
@@ -86,7 +91,9 @@ ASPECTS = {"16:9": 16 / 9, "2.39:1": 2.39, "1.85:1": 1.85, "4:3": 4 / 3,
 
 MOVES = ["static", "push_in", "pull_out", "truck_left", "truck_right",
          "pan_left", "pan_right", "tilt_up", "tilt_down", "crane_up",
-         "crane_down", "orbit_left", "orbit_right", "dolly_zoom", "handheld"]
+         "crane_down", "orbit_left", "orbit_right", "dolly_zoom", "handheld",
+         "follow", "pan_with"]
+TRACKS = ("follow", "pan_with")  # moves that keep a walking subject on its screen point
 
 # ---------------------------------------------------------------------------
 # Small vector helpers (kept dependency free so they port 1:1 to JS)
@@ -492,21 +499,102 @@ def frame_height(size, ch):
     return 1.0, sy
 
 
-def solve_shot(shot, packet):
-    """Return the solved camera for a shot: start and end poses."""
+def ease(t):
+    """The one in-between curve for every move, camera and cast alike."""
+    t = clamp(float(t), 0.0, 1.0)
+    return 2 * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 2) / 2
+
+
+def _pad3(v, d):
+    v = [float(x) for x in (v if isinstance(v, (list, tuple)) else d)][:3]
+    while len(v) < 3:
+        v.append(0.0)
+    return v
+
+
+def blocking_for(shot, cid):
+    for b in (shot or {}).get("blocking") or []:
+        if isinstance(b, dict) and b.get("char") == cid:
+            return b
+    return None
+
+
+def character_at(ch, shot, t):
+    """A character as it stands at time t (0..1) of a shot: walks from its mark
+    (or "from") to "to", turning to "facing", on the same ease as the camera."""
+    b = blocking_for(shot, ch.get("id"))
+    if not b:
+        return ch
+    p0 = _pad3(b.get("from") or ch.get("position"), [0, 0, 0])
+    p1 = _pad3(b.get("to") or p0, p0)
+    f0 = float(b.get("from_facing", ch.get("facing", 90.0)))
+    f1 = float(b.get("facing", f0))
+    d = f1 - f0
+    while d > 180:
+        d -= 360
+    while d < -180:
+        d += 360
+    e = ease(t)
+    out = dict(ch)
+    out["position"] = [p0[i] + (p1[i] - p0[i]) * e for i in range(3)]
+    out["facing"] = f0 + d * e
+    return out
+
+
+def packet_at(packet, shot, t):
+    """The packet with every character moved to where it is at time t of the shot."""
+    if not (shot and shot.get("blocking")):
+        return packet
+    w = dict(packet.get("world", {}))
+    w["characters"] = [character_at(c, shot, t) for c in w.get("characters", [])]
+    p = dict(packet)
+    p["world"] = w
+    return p
+
+
+def angles_from_quaternion(q):
+    """yaw, pitch, roll of a camera quaternion [w, x, y, z] (inverse of camera_quaternion)."""
+    w, x, y, z = (float(c) for c in q)
+    n = math.sqrt(w * w + x * x + y * y + z * z) or 1.0
+    w, x, y, z = w / n, x / n, y / n, z / n
+    right = [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)]
+    back = [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)]
+    fwd = v_mul(back, -1.0)
+    yaw = deg(math.atan2(fwd[1], fwd[0]))
+    pitch = deg(math.asin(clamp(fwd[2], -1.0, 1.0)))
+    r0 = [math.sin(rad(yaw)), -math.cos(rad(yaw)), 0.0]
+    u0 = v_cross(r0, fwd)
+    roll = deg(math.atan2(v_dot(right, u0), v_dot(right, r0)))
+    return yaw, pitch, roll
+
+
+def _override(shot):
+    o = shot.get("camera_override")
+    if not isinstance(o, dict):
+        return None
+    try:
+        pos = [float(c) for c in o["position"]][:3]
+        q = [float(c) for c in o["quaternion"]][:4]
+        lens = float(o.get("lens", shot.get("lens", 35)))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(pos) != 3 or len(q) != 4:
+        return None
+    yaw, pitch, roll = angles_from_quaternion(q)
+    return {"position": pos, "yaw": yaw, "pitch": pitch, "roll": roll, "lens": lens}
+
+
+def _target_frame(shot, packet):
+    """What the shot looks at: (target point, frame height, default eye height on screen, facing reference)."""
     world = packet.get("world", {})
     chars = world.get("characters", [])
     objs = world.get("objects", [])
     aspect = _aspect(packet)
     kind = shot.get("framing", "single")
     size = shot.get("size", "MS")
-    lens = float(shot.get("lens", 35))
-    roll = float(shot.get("dutch", 0.0))
-    az = float(shot.get("azimuth", 0.0))
     subj = _find(chars, shot.get("subject")) or (chars[0] if chars else None)
     other = _find(chars, shot.get("subject2"))
     spec = SIZES.get(size, SIZES["MS"])
-
     # --- target point, frame height, facing reference -------------------
     if kind == "insert" or spec["mode"] == "object":
         obj = _find(objs, shot.get("subject")) or _find(objs, shot.get("object"))
@@ -542,6 +630,24 @@ def solve_shot(shot, packet):
         line = math.degrees(math.atan2(eb[1] - ea[1], eb[0] - ea[0]))
         side = 1.0 if float(shot.get("side", 1)) >= 0 else -1.0
         facing = line + 90.0 * side
+
+    return target, H, sy_default, facing
+
+
+def solve_shot(shot, packet):
+    """Return the solved camera for a shot: start and end poses (and a track for walking subjects)."""
+    full = packet
+    packet = packet_at(packet, shot, 0.0)
+    world = packet.get("world", {})
+    chars = world.get("characters", [])
+    aspect = _aspect(packet)
+    kind = shot.get("framing", "single")
+    lens = float(shot.get("lens", 35))
+    roll = float(shot.get("dutch", 0.0))
+    az = float(shot.get("azimuth", 0.0))
+    subj = _find(chars, shot.get("subject")) or (chars[0] if chars else None)
+    other = _find(chars, shot.get("subject2"))
+    target, H, sy_default, facing = _target_frame(shot, packet)
 
     screen = list(shot.get("screen") or [])
     if len(screen) != 2:
@@ -592,12 +698,57 @@ def solve_shot(shot, packet):
         pos[2] = max(pos[2], 0.06)
         cam["position"] = pos
 
-    aim(cam, target, screen, aspect)
+    ov = _override(shot)
+    if ov:  # set by hand in Blender: keep the camera, measure where the subject landed
+        cam = ov
+        pr = project(target, cam, aspect)
+        screen = [round(pr[0], 5), round(pr[1], 5)] if pr else [0.5, 0.5]
+        dist = v_len(v_sub(target, cam["position"]))
+    else:
+        aim(cam, target, screen, aspect)
     start = _finish(cam, aspect)
     start.update({"target": target, "screen": screen, "frame_height": H,
                   "distance": dist})
-    end = _solve_move(shot, cam, target, screen, aspect, dist, H)
-    return {"start": start, "end": end, "aspect": aspect}
+    mv = shot.get("move") or {}
+    mtype = mv.get("type", "static") if isinstance(mv, dict) else str(mv)
+    out = {"start": start, "end": None, "aspect": aspect}
+    if mtype in TRACKS:
+        out["track"] = {"type": mtype, "target0": target,
+                        "target1": _target_frame(shot, packet_at(full, shot, 1.0))[0]}
+        out["end"] = camera_at(out, 1.0, shot, full)
+    else:
+        out["end"] = _solve_move(shot, cam, target, screen, aspect, dist, H)
+    return out
+
+
+def camera_at(solved, t, shot=None, packet=None):
+    """Camera pose at time t (0..1) of a shot. Tracking moves re-aim at the
+    walking subject every frame; other moves blend start to end on ease(t)."""
+    a, b = solved["start"], solved.get("end")
+    tr = solved.get("track")
+    if tr and shot is not None and packet is not None and t > 0:
+        target = _target_frame(shot, packet_at(packet, shot, t))[0]
+        cam = {"position": list(a["position"]), "yaw": a["yaw"], "pitch": a["pitch"],
+               "roll": a["roll"], "lens": a["lens"]}
+        if tr["type"] == "follow":
+            cam["position"] = v_add(cam["position"], v_sub(target, tr["target0"]))
+        aim(cam, target, a["screen"], solved["aspect"])
+        return _finish(cam, solved["aspect"])
+    if b is None or t <= 0:
+        return a
+    e = ease(t)
+    dy = b["yaw"] - a["yaw"]
+    while dy > 180:
+        dy -= 360
+    while dy < -180:
+        dy += 360
+    pos = [x + (y - x) * e for x, y in zip(a["position"], b["position"])]
+    yaw = a["yaw"] + dy * e
+    pitch = a["pitch"] + (b["pitch"] - a["pitch"]) * e
+    roll = a["roll"] + (b["roll"] - a["roll"]) * e
+    lens = a["lens"] + (b["lens"] - a["lens"]) * e
+    return _finish({"position": pos, "yaw": yaw, "pitch": pitch, "roll": roll, "lens": lens},
+                   solved["aspect"])
 
 
 def _finish(cam, aspect):
@@ -832,7 +983,11 @@ if HAVE_BPY:
 
     def _shared(kind):
         me = _MESH_CACHE.get(kind)
-        if me is None or me.name not in bpy.data.meshes:
+        try:  # a cached mesh dies when another file is opened in the same session
+            alive = me is not None and bpy.data.meshes.get(me.name) == me
+        except ReferenceError:
+            alive = False
+        if not alive:
             me = _prim_mesh(kind)
             _MESH_CACHE[kind] = me
         return me
@@ -1083,24 +1238,32 @@ if HAVE_BPY:
         ob["dable_shot"] = shot["id"]
         return ob
 
-    def _key_camera(ob, solved, f0, f1, shot):
+    def _set_pose(ob, pose, prev_q=None):
+        q = Quaternion(pose["quaternion"])
+        if prev_q is not None and q.dot(prev_q) < 0:  # keep the shortest way round
+            q.negate()
+        ob.location = pose["position"]
+        ob.rotation_quaternion = q
+        ob.data.lens = pose["lens"]
+        return q
+
+    def _key_camera(ob, solved, f0, f1, shot, packet):
+        """Bake moves once per frame from the solver, so every frame Blender
+        renders is the frame the browser shows (no Bezier drift)."""
         st, en = solved["start"], solved["end"]
-        if en is None and (shot.get("move") or {}).get("type") != "handheld":
+        handheld = (shot.get("move") or {}).get("type") == "handheld"
+        if en is None and not handheld:
             return
-        ob.keyframe_insert("location", frame=f0)
-        ob.keyframe_insert("rotation_quaternion", frame=f0)
-        ob.data.keyframe_insert("lens", frame=f0)
-        if en is not None:
-            ob.location = en["position"]
-            ob.rotation_quaternion = Quaternion(en["quaternion"])
-            ob.data.lens = en["lens"]
-            ob.keyframe_insert("location", frame=f1)
-            ob.keyframe_insert("rotation_quaternion", frame=f1)
-            ob.data.keyframe_insert("lens", frame=f1)
-            ob.location = st["position"]
-            ob.rotation_quaternion = Quaternion(st["quaternion"])
-            ob.data.lens = st["lens"]
-        if (shot.get("move") or {}).get("type") == "handheld":
+        frames = list(range(f0, f1 + 1)) if en is not None else [f0]
+        q = None
+        for f in frames:
+            t = 0.0 if f1 == f0 else (f - f0) / float(f1 - f0)
+            q = _set_pose(ob, camera_at(solved, t, shot, packet), q)
+            ob.keyframe_insert("location", frame=f)
+            ob.keyframe_insert("rotation_quaternion", frame=f)
+            ob.data.keyframe_insert("lens", frame=f)
+        _set_pose(ob, st)
+        if handheld:
             act = ob.animation_data.action if ob.animation_data else None
             for fc in _fcurves(act):
                 if fc.data_path in ("location", "rotation_quaternion"):
@@ -1108,6 +1271,34 @@ if HAVE_BPY:
                     mod.scale = 18.0
                     mod.strength = 0.012 if fc.data_path == "location" else 0.006
                     mod.phase = hash((shot["id"], fc.array_index)) % 100
+
+    def _key_cast(roots, packet, frames):
+        """Walk people across their blocking: one key per frame inside a shot
+        that moves them, their mark everywhere else."""
+        chars = {c.get("id"): c for c in packet.get("world", {}).get("characters", [])}
+        movers = {b.get("char") for s, _, _ in frames for b in (s.get("blocking") or []) if isinstance(b, dict)}
+        for cid in movers:
+            root, ch = roots.get(cid), chars.get(cid)
+            if root is None or ch is None:
+                continue
+            mark = _pad3(ch.get("position"), [0, 0, 0])
+            f_mark = float(ch.get("facing", 90.0))
+            for shot, f0, f1 in frames:
+                walk = blocking_for(shot, cid) is not None
+                for f in (range(f0, f1 + 1) if walk else (f0, f1)):
+                    t = 0.0 if f1 == f0 else (f - f0) / float(f1 - f0)
+                    now = character_at(ch, shot, t)
+                    dth = rad(float(now["facing"]) - f_mark)
+                    c, sn = math.cos(dth), math.sin(dth)
+                    p = now["position"]
+                    # parts were built at the mark: turn about the mark, then carry to the new spot
+                    root.location = (p[0] - (c * mark[0] - sn * mark[1]), p[1] - (sn * mark[0] + c * mark[1]), p[2] - mark[2])
+                    root.rotation_euler = (0.0, 0.0, dth)
+                    root.keyframe_insert("location", frame=f)
+                    root.keyframe_insert("rotation_euler", frame=f)
+            root.location = (0.0, 0.0, 0.0)
+            root.rotation_euler = (0.0, 0.0, 0.0)
+            root["dable_animated"] = True
 
     def _fcurves(action):
         """F-curves of an action across the 4.x and 5.x (layered) APIs."""
@@ -1128,6 +1319,9 @@ if HAVE_BPY:
         if clear and not bpy.data.collections.get(COLL):
             for ob in list(scene.objects):
                 bpy.data.objects.remove(ob, do_unlink=True)
+        clean = {k: v for k, v in packet.items() if not k.startswith("_") or k == "_dable"}
+        clean["shots"] = [{k: v for k, v in s.items() if k != "camera"} for s in packet.get("shots", [])]
+        scene["dable_packet"] = json.dumps(clean)  # the plan travels with the .blend, for export
         solve_packet(packet)
         coll, sub = _fresh_collection(scene)
         scene.unit_settings.system = "METRIC"
@@ -1156,6 +1350,7 @@ if HAVE_BPY:
 
         palette = [[0.95, 0.25, 0.2], [0.2, 0.55, 0.95], [0.95, 0.8, 0.15],
                    [0.25, 0.85, 0.45], [0.8, 0.35, 0.9], [0.95, 0.55, 0.2]]
+        cast = {}
         accents = {"nose": _mat("Dable Nose", [0.93, 0.91, 0.86], 0.4),
                    "eye": _mat("Dable Eye", [0.06, 0.06, 0.07], 0.3)}
         for i, ch in enumerate(world.get("characters", [])):
@@ -1164,6 +1359,7 @@ if HAVE_BPY:
                                  palette[i % len(palette)], accents)
             root = _parent(parts, f"CAST_{ch.get('name', ch.get('id'))}", sub["Cast"])
             root["dable_id"] = ch.get("id")
+            cast[ch.get("id")] = root
 
         _sun(scene, packet, sub["Lights"])
         for spec in light_rig(packet):
@@ -1174,15 +1370,81 @@ if HAVE_BPY:
         frames = shot_frames(packet)
         for shot, f0, f1 in frames:
             ob = _camera_obj(shot, shot["camera"], sub["Cameras"], packet)
-            _key_camera(ob, shot["camera"], f0, f1, shot)
+            _key_camera(ob, shot["camera"], f0, f1, shot, packet)
             mk = scene.timeline_markers.new(shot["id"], frame=f0)
             mk.camera = ob
             cams[shot["id"]] = (ob, f0, f1)
+        _key_cast(cast, packet, frames)
         if frames:
             scene.frame_start = frames[0][1]
             scene.frame_end = frames[-1][2]
             scene.camera = cams[frames[0][0]["id"]][0]
+            scene.frame_set(frames[0][1])
+        bpy.context.view_layer.update()
+        for ob in scene.objects:  # remember where every set piece and person started
+            if "dable_id" in ob and not ob.get("dable_animated"):
+                ob["dable_m0"] = [v for row in ob.matrix_world for v in row]
         return cams
+
+    # ---------------- back to Dable --------------------------------------
+
+    def export_packet(scene=None, pos_tol=1e-3, ang_tol=0.05, lens_tol=0.01, log=print):
+        """Read the scene back into the plan it was built from. Cameras moved by
+        hand become camera_override; moved set pieces and people get new marks.
+        Everything that changed is locked as yours."""
+        scene = scene or bpy.context.scene
+        if "dable_packet" not in scene:
+            raise RuntimeError("this scene was not built by Dable (no stored plan)")
+        pk = json.loads(scene["dable_packet"])
+        origin = pk.setdefault("_dable", {}).setdefault("origin", {})
+        solved = solve_packet(json.loads(scene["dable_packet"]))
+        cams = {ob["dable_shot"]: ob for ob in scene.objects if "dable_shot" in ob}
+        changed = []
+        for (shot, f0, _), ref in zip(shot_frames(pk), solved["shots"]):
+            ob = cams.get(shot["id"])
+            if ob is None:
+                continue
+            scene.frame_set(f0)
+            mw = ob.matrix_world
+            loc, q, lens = list(mw.translation), mw.to_quaternion(), float(ob.data.lens)
+            st = ref["camera"]["start"]
+            dpos = max(abs(a - b) for a, b in zip(loc, st["position"]))
+            dang = math.degrees(q.rotation_difference(Quaternion(st["quaternion"])).angle)
+            if dpos > pos_tol or dang > ang_tol or abs(lens - st["lens"]) > lens_tol:
+                shot["camera_override"] = {"position": [round(v, 5) for v in loc],
+                                           "quaternion": [round(v, 6) for v in q], "lens": round(lens, 3)}
+                origin[f"shot:{shot['id']}:camera_override"] = "you"
+                changed.append(f"{shot['id']} camera ({dpos:.3f} m, {dang:.2f}°, {lens:.1f} mm)")
+        scene.frame_set(scene.frame_start)
+        bpy.context.view_layer.update()
+        world = pk.get("world", {})
+        items = {c.get("id"): ("char", c) for c in world.get("characters", [])}
+        items.update({o.get("id"): ("obj", o) for o in world.get("objects", [])})  # ids are unique across both
+        for ob in scene.objects:
+            if "dable_id" not in ob or "dable_m0" not in ob or ob.get("dable_animated"):
+                continue
+            if ob["dable_id"] not in items:
+                continue
+            kind, it = items[ob["dable_id"]]
+            m0 = Matrix([list(ob["dable_m0"][i * 4:i * 4 + 4]) for i in range(4)])
+            delta = ob.matrix_world @ m0.inverted()
+            if max(abs(delta[i][j] - (1.0 if i == j else 0.0)) for i in range(4) for j in range(4)) < pos_tol:
+                continue
+            p = _pad3(it.get("position"), [0, 0, 0])
+            newp = delta @ Vector(p)
+            dyaw = math.degrees(math.atan2(delta[1][0], delta[0][0]))
+            it["position"] = [round(v, 4) for v in newp]
+            origin[f"{kind}:{it.get('id')}:position"] = "you"
+            key = "facing" if kind == "char" else "rotation"
+            if abs(dyaw) > ang_tol:
+                it[key] = round(float(it.get(key, 90.0 if kind == "char" else 0.0)) + dyaw, 3)
+                origin[f"{kind}:{it.get('id')}:{key}"] = "you"
+            changed.append(f"{it.get('name', it.get('id'))} moved to {it['position']}" + (f", turned {dyaw:+.1f}°" if abs(dyaw) > ang_tol else ""))
+        for c in changed:
+            log("[dable] " + c)
+        if not changed:
+            log("[dable] nothing changed since the scene was built")
+        return pk
 
     # ---------------- control passes ------------------------------------
 
@@ -1391,15 +1653,42 @@ if HAVE_BPY:
             self.report({"INFO"}, f"Dable: built {len(pk.get('shots', []))} shot(s)")
             return {"FINISHED"}
 
+    from bpy_extras.io_utils import ExportHelper
+
+    class DABLE_OT_export(bpy.types.Operator, ExportHelper):
+        """Write this scene back to a Dable shot packet: moved cameras, props and people come back locked"""
+        bl_idname = "dable.export_packet"
+        bl_label = "Export Dable shot packet"
+        filename_ext = ".json"
+        filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+
+        def execute(self, context):
+            try:
+                pk = export_packet(context.scene)
+            except RuntimeError as e:
+                self.report({"ERROR"}, str(e))
+                return {"CANCELLED"}
+            with open(self.filepath, "w", encoding="utf-8") as fh:
+                json.dump(pk, fh, indent=1)
+            self.report({"INFO"}, "Dable: wrote " + os.path.basename(self.filepath) + "; open it in Dable")
+            return {"FINISHED"}
+
     def _menu(self, context):
         self.layout.operator(DABLE_OT_import.bl_idname, text="Dable shot packet (.json)")
 
+    def _menu_export(self, context):
+        self.layout.operator(DABLE_OT_export.bl_idname, text="Dable shot packet (.json)")
+
     def register():
         bpy.utils.register_class(DABLE_OT_import)
+        bpy.utils.register_class(DABLE_OT_export)
         bpy.types.TOPBAR_MT_file_import.append(_menu)
+        bpy.types.TOPBAR_MT_file_export.append(_menu_export)
 
     def unregister():
         bpy.types.TOPBAR_MT_file_import.remove(_menu)
+        bpy.types.TOPBAR_MT_file_export.remove(_menu_export)
+        bpy.utils.unregister_class(DABLE_OT_export)
         bpy.utils.unregister_class(DABLE_OT_import)
 
 
@@ -1415,7 +1704,16 @@ def _cli(argv):
     ap.add_argument("--shots", default="")
     ap.add_argument("--no-render", action="store_true")
     ap.add_argument("--save-blend", action="store_true")
+    ap.add_argument("--export-packet", default="", help="write the open scene back to a packet .json (no rebuild)")
     a = ap.parse_args(argv)
+    if a.export_packet:
+        if not HAVE_BPY:
+            ap.error("--export-packet needs Blender")
+        pk = export_packet()
+        with open(a.export_packet, "w", encoding="utf-8") as fh:
+            json.dump(pk, fh, indent=1)
+        print("[dable] wrote", a.export_packet)
+        return
     if a.packet:
         pk = json.load(open(a.packet, encoding="utf-8"))
         pk["_base_dir"] = os.path.dirname(os.path.abspath(a.packet))

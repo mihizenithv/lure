@@ -34,6 +34,7 @@
     {"id": "S04", "title": "Maya decides", "duration": 4, "framing": "single", "subject": "maya", "size": "MCU", "elevation": "low", "azimuth": 30, "lens": 24, "screen": [0.36, 0.38], "move": {"type": "push_in", "amount": 0.25}, "focus": {"dof": true, "fstop": 2.0}},
     {"id": "S05", "title": "Ravi hears it", "duration": 3, "framing": "single", "subject": "ravi", "size": "CU", "elevation": "slight_high", "azimuth": -20, "lens": 85, "screen": [0.62, 0.42]},
     {"id": "S06", "title": "The ticket", "duration": 2, "framing": "insert", "subject": "letter", "size": "INSERT", "elevation": "high", "azimuth": 10, "lens": 50},
-    {"id": "S07", "title": "Maya leaves", "duration": 4, "framing": "single", "subject": "maya", "size": "FS", "elevation": "eye", "azimuth": 70, "lens": 35, "dutch": 12, "move": {"type": "pan_left", "amount": 0.3}}
+    {"id": "S07", "title": "Maya leaves", "action": "Maya walks away toward the stairs", "duration": 5, "framing": "single", "subject": "maya", "size": "FS", "elevation": "eye", "azimuth": -70, "lens": 35, "dutch": 12, "move": {"type": "pan_with"},
+     "blocking": [{"char": "maya", "to": [2.6, -1.6, 0], "facing": 300}]}
   ]
 }
