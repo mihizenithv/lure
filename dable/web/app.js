@@ -32,11 +32,11 @@ function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.ad
 
 // ---------------------------------------------------------------- state
 const STAGES = [
-  ['story', 'Story'], ['world', 'World'], ['blocking', 'Blocking'], ['camera', 'Camera'], ['light', 'Light'], ['deliver', 'Deliver'],
+  ['story', 'Story'], ['world', 'World'], ['blocking', 'Blocking'], ['camera', 'Camera'], ['light', 'Light'], ['cut', 'Cut'], ['deliver', 'Deliver'],
 ];
 const state = {
   packet: null, shotId: null, stage: 'story', sel: null, t: 0, playing: false,
-  questions: [], answers: {}, notes: [], refs: {}, models: {}, pins: {}, gallery: null, busy: {}, matched: null,
+  questions: [], answers: {}, notes: [], refs: {}, models: {}, pins: {}, gallery: null, busy: {}, matched: null, cut: null,
   conform: { img: null, video: null, pts: [], loose: true, tool: 'generic' },
   hud: { solve: null, frame: null, thumbs: null, ai: null },
 };
@@ -66,8 +66,10 @@ useCap('dictation').then(d => { caps.dictation = d || null; if (state.stage === 
 // Anything Claude (or a hand-edited file) gives us is checked against the
 // solver's own vocabularies before it can reach the geometry.
 const SIZE_ORDER = ['ECU', 'CU', 'MCU', 'MS', 'COWBOY', 'MWS', 'FS', 'WS', 'EWS'];
-const MOVES = ['static', 'push_in', 'pull_out', 'dolly_zoom', 'truck_left', 'truck_right', 'pan_left', 'pan_right', 'tilt_up', 'tilt_down', 'crane_up', 'crane_down', 'orbit_left', 'orbit_right', 'handheld'];
+const MOVES = ['static', 'push_in', 'pull_out', 'dolly_zoom', 'truck_left', 'truck_right', 'pan_left', 'pan_right', 'tilt_up', 'tilt_down', 'crane_up', 'crane_down', 'orbit_left', 'orbit_right', 'handheld', 'follow', 'pan_with'];
+const CAM_FIELDS = ['framing', 'subject', 'subject2', 'side', 'size', 'elevation', 'elevation_deg', 'level', 'azimuth', 'lens', 'screen', 'screen2', 'dutch'];
 const FRAMINGS = ['single', 'two_shot', 'ots', 'pov', 'insert'];
+const BEATS = [['neutral', 'Even'], ['tense', 'Tense'], ['turn', 'Turning point'], ['quiet', 'Quiet']];
 const num = (v, d) => (typeof v === 'number' && isFinite(v)) ? v : (typeof v === 'string' && v.trim() !== '' && isFinite(+v) ? +v : d);
 const vec = (v, n, d) => { const a = Array.isArray(v) ? v.map(x => num(x, 0)) : []; while (a.length < n) a.push(d[a.length] ?? 0); return a.slice(0, n); };
 const hex = (v, d) => (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)) ? v : d;
@@ -131,6 +133,9 @@ function normalize(p) {
     if (s.elevation_deg != null && isFinite(+s.elevation_deg)) r.elevation_deg = clamp(+s.elevation_deg, -89, 89);
     if (s.level && Object.prototype.hasOwnProperty.call(G.LEVELS, s.level)) r.level = s.level;
     if (Array.isArray(s.screen)) r.screen = vec(s.screen, 2, [0.5, 0.4]).map(v => clamp(v, 0.02, 0.98));
+    if (Array.isArray(s.screen2) && (r.framing === 'two_shot' || r.framing === 'ots')) r.screen2 = vec(s.screen2, 2, [0.3, 0.4]).map(v => clamp(v, -0.3, 1.3));
+    if (s.line != null) r.line = String(s.line).slice(0, 24);
+    if (s.reset_marks) r.reset_marks = true;
     if (s.dutch) r.dutch = clamp(num(s.dutch, 0), -45, 45);
     if (s.side != null) r.side = num(s.side, 1) >= 0 ? 1 : -1;
     if (s.lens_locked) r.lens_locked = true;
@@ -138,8 +143,39 @@ function normalize(p) {
     const t = typeof mv === 'object' ? mv.type : mv;
     if (t && t !== 'static') r.move = { type: pick(t, MOVES, 'static'), amount: clamp(num(mv.amount, 0.3), 0, 1) };
     if (s.focus && typeof s.focus === 'object') r.focus = { dof: !!s.focus.dof, fstop: clamp(num(s.focus.fstop, 2.8), 0.9, 22) };
+    if (Array.isArray(s.blocking)) {
+      const seen = new Set();
+      const bl = s.blocking.filter(b => b && cIds.includes(b.char) && Array.isArray(b.to) && !seen.has(b.char) && seen.add(b.char)).slice(0, 12).map(b => {
+        const o = { char: b.char, to: vec(b.to, 3, [0, 0, 0]) };
+        if (Array.isArray(b.from)) o.from = vec(b.from, 3, [0, 0, 0]);
+        if (b.facing != null && isFinite(+b.facing)) o.facing = +b.facing;
+        if (b.from_facing != null && isFinite(+b.from_facing)) o.from_facing = +b.from_facing;
+        if (Array.isArray(b.path)) { const pts = b.path.filter(q => Array.isArray(q) && q.length >= 2).slice(0, 16).map(q => vec(q, 3, [0, 0, 0])); if (pts.length) o.path = pts; }
+        if (b.t0 != null && isFinite(+b.t0)) o.t0 = clamp(+b.t0, 0, 1);
+        if (b.t1 != null && isFinite(+b.t1)) o.t1 = clamp(+b.t1, 0, 1);
+        if (o.t0 != null && o.t1 != null && o.t1 <= o.t0) { delete o.t0; delete o.t1; }
+        return o;
+      });
+      if (bl.length) r.blocking = bl;
+    }
+    const ov = s.camera_override;
+    if (ov && Array.isArray(ov.position) && Array.isArray(ov.quaternion) && ov.quaternion.length === 4 && ov.quaternion.some(v => num(v, 0) !== 0))
+      r.camera_override = { position: vec(ov.position, 3, [0, 0, 1]), quaternion: vec(ov.quaternion, 4, [1, 0, 0, 0]), lens: clamp(num(ov.lens, r.lens), 4, 600) };
     return r;
   });
+  if (Array.isArray(p.dialogue)) {
+    const lIds = new Set();
+    out.dialogue = p.dialogue.filter(l => l && cIds.includes(l.speaker) && String(l.text || '').trim()).slice(0, 200).map((l, i) => {
+      let id = String(l.id || `L${i + 1}`).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || `L${i + 1}`;
+      while (lIds.has(id)) id += 'b';
+      lIds.add(id);
+      const o = { id, speaker: l.speaker, text: String(l.text).trim().slice(0, 600) };
+      if (l.to && cIds.includes(l.to) && l.to !== l.speaker) o.to = l.to;
+      if (l.beat && BEATS.some(([k]) => k === l.beat)) o.beat = l.beat;
+      if (l.pause != null && isFinite(+l.pause)) o.pause = clamp(+l.pause, 0, 10);
+      return o;
+    });
+  }
   if (p._dable && typeof p._dable === 'object') out._dable = clone(p._dable);
   return out;
 }
@@ -171,7 +207,7 @@ function mergeProposal(prop) {
     if (!t) { t = clone(s); next.shots.push(t); }
     for (const k of mine) { const f = k.split(':')[2]; if (s[f] !== undefined) t[f] = clone(s[f]); else delete t[f]; }
   }
-  for (const s of next.shots) for (const f of ['size', 'elevation', 'azimuth', 'lens', 'framing', 'move', 'screen'])
+  for (const s of next.shots) for (const f of ['size', 'elevation', 'azimuth', 'lens', 'framing', 'move', 'screen', 'blocking'])
     if (!O[shotKey(s, f)] && s[f] !== undefined) O[shotKey(s, f)] = 'ai';
   state.packet = normalize(next);
   state.packet._dable = cur._dable;
@@ -231,7 +267,12 @@ function buildScene(packet, flat) {
   const ground = new THREE.Mesh(GEO.box, mat(w.ground.color, 0.95)); ground.scale.set(gs[0], gs[1], 0.02); ground.position.set(0, 0, -0.01); ground.receiveShadow = true;
   scene.add(ground);
   for (const o of w.objects) { const g = new THREE.Group(); addParts(g, G.objectParts(o), o.color, 0.75); scene.add(g); }
-  for (const c of w.characters) { const g = new THREE.Group(); addParts(g, G.characterParts(c), c.color, 0.55); scene.add(g); }
+  scene.userData.cast = [];
+  for (const c of w.characters) {
+    const g = new THREE.Group(); addParts(g, G.characterParts(c), c.color, 0.55);
+    g.userData = { id: c.id, mark: [0, 1, 2].map(i => +(c.position[i] || 0)), facing: +c.facing || 0 };
+    scene.add(g); scene.userData.cast.push(g);
+  }
   scene.add(new THREE.HemisphereLight(new THREE.Color(packet.world.sky_color || tod[0]), new THREE.Color(w.ground.color), flat ? 1.6 : 0.18 + tod[1] * 0.55));
   if (flat) { scene.add(new THREE.AmbientLight(0xffffff, 0.9)); }
   const [, , temp, elev, power] = tod;
@@ -258,6 +299,26 @@ function sceneFor(packet, flat) {
   const s = buildScene(packet, flat);
   if (packet === state.packet) { disposeScene(sceneCache.scene); sceneCache = { key, scene: s }; }
   return s;
+}
+// People walk inside a shot: the parts were built on their mark, so turn the
+// group about the mark and carry it to where the solver says they are at t.
+function poseCast(scene, packet, shot, t) {
+  for (const g of scene.userData.cast || []) {
+    const ch = (packet.world.characters || []).find(c => c.id === g.userData.id);
+    const now = ch && shot ? G.characterAt(ch, shot, t) : ch;
+    if (!now || now === ch) { g.position.set(0, 0, 0); g.rotation.set(0, 0, 0); continue; }
+    const m = g.userData.mark, th = rad(now.facing - g.userData.facing), c = Math.cos(th), sn = Math.sin(th), p = now.position;
+    g.rotation.set(0, 0, th); g.position.set(p[0] - (c * m[0] - sn * m[1]), p[1] - (sn * m[0] + c * m[1]), (p[2] || 0) - m[2]);
+  }
+  return scene;
+}
+const walkers = shot => (shot.blocking || []).map(b => findChar(b.char)).filter(Boolean);
+function walkWords(shot) {
+  return (shot.blocking || []).map(b => {
+    const c = findChar(b.char); if (!c) return null;
+    const p0 = b.from || c.position, d = Math.hypot(b.to[0] - p0[0], b.to[1] - p0[1]);
+    return `${c.name} walks ${r2(d)} m${b.facing != null ? `, ending facing ${Math.round(b.facing)}°` : ''}`;
+  }).filter(Boolean);
 }
 function disposeScene(s) { if (!s) return; s.traverse(o => { if (o.shadow && o.shadow.map) o.shadow.map.dispose(); }); }
 
@@ -287,7 +348,7 @@ function renderStill(shot, packet, width = 400, t = 0) {
   const solved = shot.camera && packet === state.packet ? shot.camera : solveOne(shot, packet);
   const asp = solved.aspect, r = thumbRenderer();
   r.setSize(width, Math.round(width / asp), false);
-  r.render(sceneFor(packet, $('#flatToggle')?.checked), threeCamera(G.cameraAt(solved, t), asp));
+  r.render(poseCast(sceneFor(packet, $('#flatToggle')?.checked), packet, shot, t), threeCamera(G.cameraAt(solved, t, shot, packet), asp));
   return r.domElement.toDataURL('image/jpeg', 0.84);
 }
 
@@ -309,12 +370,14 @@ function drawViewfinder() {
   if (!vfR) vfSize = layoutViewport();
   if (!shot || !shot.camera) { vfR.setClearColor(0x07080a); vfR.clear(); $('#overlay').innerHTML = ''; $('#slate').textContent = 'No shot yet'; return; }
   const t0 = performance.now();
-  const pose = G.cameraAt(shot.camera, state.t);
-  vfR.render(sceneFor(state.packet, $('#flatToggle').checked), threeCamera(pose, shot.camera.aspect));
+  const pose = G.cameraAt(shot.camera, state.t, shot, state.packet);
+  vfR.render(poseCast(sceneFor(state.packet, $('#flatToggle').checked), state.packet, shot, state.t), threeCamera(pose, shot.camera.aspect));
   state.hud.frame = performance.now() - t0;
   drawOverlay(shot, pose);
   const sl = $('#slate'); sl.textContent = '';
-  sl.append(el('b', { text: shot.id }), `${shot.size} · ${elevWord(shot)} · ${r2(pose.lens)} mm · ${azWord(shot, true)}${shot.move ? ' · ' + shot.move.type.replace('_', ' ') : ''} · ${shot.duration}s`);
+  sl.append(el('b', { text: shot.id }), `${shot.size} · ${elevWord(shot)} · ${r2(pose.lens)} mm · ${azWord(shot, true)}${shot.move ? ' · ' + shot.move.type.replace('_', ' ') : ''}${shot.blocking ? ' · ' + walkers(shot).map(c => c.name).join(', ') + ' walking' : ''}${shot.camera_override ? ' · set in Blender' : ''} · ${shot.duration}s`);
+  const V = visOf(shot);
+  if (V && V.verdict && V.verdict !== 'clear') sl.append(el('span', { class: 'slate-warn', title: V.sentence || '', text: V.verdict === 'blocked' ? ' · blocked' : ' · partly blocked' }));
   updateHud();
 }
 function drawOverlay(shot, pose) {
@@ -328,25 +391,40 @@ function drawOverlay(shot, pose) {
     svg.append(mk('line', { x1: w / 2 - 8, y1: h / 2, x2: w / 2 + 8, y2: h / 2, class: 'centre' }), mk('line', { x1: w / 2, y1: h / 2 - 8, x2: w / 2, y2: h / 2 + 8, class: 'centre' }));
   }
   const st = shot.camera.start;
-  const pr = G.project(st.target, { ...pose }, shot.camera.aspect);
+  const tgt = shot.blocking && state.t > 0 ? G.targetFrame(shot, G.packetAt(state.packet, shot, state.t))[0] : st.target;
+  const pr = G.project(tgt, { ...pose }, shot.camera.aspect);
   if (!pr) return;
   const x = pr[0] * w, y = pr[1] * h;
   if ($('#guideToggle').checked) svg.append(mk('line', { x1: 0, y1: y, x2: w, y2: y, class: 'eyeline' }));
   const lockedScr = locked(shotKey(shot, 'screen'));
   svg.append(mk('circle', { cx: x, cy: y, r: 11, class: 'target' + (lockedScr ? ' locked' : '') }), mk('circle', { cx: x, cy: y, r: 2, class: 'target-dot' }));
   const hit = mk('circle', { cx: x, cy: y, r: 22, class: 'hit' });
-  hit.addEventListener('pointerdown', startScreenDrag);
+  hit.addEventListener('pointerdown', ev => startScreenDrag(ev, 'screen'));
   svg.append(hit);
+  // second person in a two-shot or over-the-shoulder: their own ring, solved exactly when set
+  if (['two_shot', 'ots'].includes(shot.framing) && shot.subject2) {
+    const c2 = (G.packetAt(state.packet, shot, state.t).world.characters || []).find(c => c.id === shot.subject2);
+    const p2 = c2 && G.project(G.eyePoint(c2), { ...pose }, shot.camera.aspect);
+    if (p2) {
+      const x2 = p2[0] * w, y2 = p2[1] * h, on = !!shot.screen2;
+      svg.append(mk('circle', { cx: x2, cy: y2, r: 9, class: 'target second' + (on ? ' set' : '') + (locked(shotKey(shot, 'screen2')) ? ' locked' : '') }));
+      const hit2 = mk('circle', { cx: x2, cy: y2, r: 18, class: 'hit' });
+      hit2.addEventListener('pointerdown', ev => startScreenDrag(ev, 'screen2'));
+      svg.append(hit2);
+    }
+  }
 }
-function startScreenDrag(ev) {
+function startScreenDrag(ev, field = 'screen') {
   const shot = curShot(); if (!shot) return;
   ev.preventDefault();
   const svg = $('#overlay'); svg.setPointerCapture(ev.pointerId);
   let raf = 0;
   const move = e => {
     const r = svg.getBoundingClientRect();
-    shot.screen = [clamp((e.clientX - r.left) / r.width, 0.04, 0.96), clamp((e.clientY - r.top) / r.height, 0.04, 0.96)].map(v => Math.round(v * 1000) / 1000);
-    mark(shotKey(shot, 'screen'), 'you');
+    const lo = field === 'screen2' ? -0.2 : 0.04, hi = field === 'screen2' ? 1.2 : 0.96;
+    shot[field] = [clamp((e.clientX - r.left) / r.width, lo, hi), clamp((e.clientY - r.top) / r.height, Math.max(lo, 0.02), Math.min(hi, 0.98))].map(v => Math.round(v * 1000) / 1000);
+    if (field === 'screen2' && !shot.screen) shot.screen = shot.camera.start.screen.slice();
+    mark(shotKey(shot, field), 'you'); if (shot.camera_override) { delete shot.camera_override; mark(shotKey(shot, 'camera_override'), null); }
     if (!raf) raf = requestAnimationFrame(() => { raf = 0; state.t = 0; shot.camera = solveOne(shot); drawViewfinder(); drawPlan(); });
   };
   const up = () => { svg.removeEventListener('pointermove', move); svg.removeEventListener('pointerup', up); changed({ quiet: true }); };
@@ -401,7 +479,17 @@ function drawPlan() {
       g.setLineDash([4, 4]); g.strokeStyle = tally + '99'; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); g.setLineDash([]);
     }
   }
-  for (const c of chars()) {
+  for (const b of (shot && shot.blocking) || []) {
+    const c = findChar(b.char); if (!c) continue;
+    const p0 = b.from || c.position, [ax, ay] = V.toPx(p0[0], p0[1]), [bx, by] = V.toPx(b.to[0], b.to[1]), r = Math.max(6, 0.25 * V.s);
+    g.setLineDash([5, 4]); g.strokeStyle = c.color; g.lineWidth = 2; g.beginPath(); g.moveTo(ax, ay); g.lineTo(bx, by); g.stroke(); g.setLineDash([]);
+    g.globalAlpha = 0.45; g.fillStyle = c.color; g.beginPath(); g.arc(bx, by, r, 0, 7); g.fill(); g.globalAlpha = 1;
+    g.strokeStyle = c.color; g.lineWidth = 1.5; g.beginPath(); g.arc(bx, by, r, 0, 7); g.stroke();
+    const f = rad(b.facing ?? c.facing); g.beginPath(); g.moveTo(bx + Math.cos(f) * r, by - Math.sin(f) * r); g.lineTo(bx + Math.cos(f) * (r + 9), by - Math.sin(f) * (r + 9)); g.stroke();
+    g.fillStyle = ink; g.fillText(`${c.name} ends here`, bx + r + 4, by - r - 2);
+  }
+  const castNow = shot && shot.blocking ? G.packetAt(state.packet, shot, state.t).world.characters : chars();
+  for (const c of castNow) {
     const [px, py] = V.toPx(c.position[0], c.position[1]), r = Math.max(6, 0.25 * V.s);
     g.fillStyle = c.color; g.beginPath(); g.arc(px, py, r, 0, 7); g.fill();
     g.strokeStyle = state.sel?.id === c.id ? ink : 'rgba(0,0,0,.4)'; g.lineWidth = 1.5; g.stroke();
@@ -414,12 +502,12 @@ function drawPlan() {
     if (!s.camera) continue;
     const p = s.camera.start.position, [px, py] = V.toPx(p[0], p[1]), cur = s.id === state.shotId;
     if (cur) {
-      const pose = G.cameraAt(s.camera, state.t), [ppx, ppy] = V.toPx(pose.position[0], pose.position[1]);
+      const pose = G.cameraAt(s.camera, state.t, s, state.packet), [ppx, ppy] = V.toPx(pose.position[0], pose.position[1]);
       const half = rad(s.camera.start.hfov / 2), y = rad(pose.yaw), L = 1400;
       g.fillStyle = tally + '18'; g.strokeStyle = tally; g.lineWidth = 1;
       g.beginPath(); g.moveTo(ppx, ppy); g.lineTo(ppx + Math.cos(y + half) * L, ppy - Math.sin(y + half) * L); g.lineTo(ppx + Math.cos(y - half) * L, ppy - Math.sin(y - half) * L); g.closePath(); g.fill();
       g.beginPath(); g.moveTo(ppx, ppy); g.lineTo(ppx + Math.cos(y + half) * L, ppy - Math.sin(y + half) * L); g.moveTo(ppx, ppy); g.lineTo(ppx + Math.cos(y - half) * L, ppy - Math.sin(y - half) * L); g.stroke();
-      if (s.camera.end) { const e = s.camera.end.position, [ex, ey] = V.toPx(e[0], e[1]); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(px, py); g.lineTo(ex, ey); g.stroke(); g.setLineDash([]); }
+      if (s.camera.end) { const e = s.camera.end.position, [ex, ey] = V.toPx(e[0], e[1]); g.strokeStyle = tally; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(px, py); g.lineTo(ex, ey); g.stroke(); g.setLineDash([]); }
       g.fillStyle = tally; g.beginPath(); g.arc(ppx, ppy, 6, 0, 7); g.fill();
       g.fillStyle = ink; g.fillText(`${s.id} · ${r2(s.camera.start.position[2])} m high`, ppx + 9, ppy - 8);
     } else { g.fillStyle = mute; g.beginPath(); g.arc(px, py, 3, 0, 7); g.fill(); g.fillText(s.id, px + 5, py - 4); }
@@ -427,6 +515,10 @@ function drawPlan() {
 }
 function planHit(px, py) {
   const V = plan.view, shot = curShot();
+  for (const b of (shot && shot.blocking) || []) {
+    const [x, y] = V.toPx(b.to[0], b.to[1]);
+    if (Math.hypot(px - x, py - y) < Math.max(8, 0.3 * V.s)) return { type: 'walk', item: b };
+  }
   if (shot && shot.camera && shot.framing !== 'ots' && shot.framing !== 'pov') {
     const [cx, cy] = V.toPx(...shot.camera.start.position.slice(0, 2));
     if (Math.hypot(px - cx, py - cy) < 10) return { type: 'cam' };
@@ -450,13 +542,14 @@ function initPlan() {
     const r = cv.getBoundingClientRect(), h = planHit(e.clientX - r.left, e.clientY - r.top);
     if (!h) return;
     plan.drag = h; cv.setPointerCapture(e.pointerId);
-    if (h.item) { state.sel = { type: h.type === 'obj' ? 'obj' : 'char', id: h.item.id }; if (state.stage === 'world' || state.stage === 'blocking') renderInspector(); }
+    if (h.item && h.type !== 'walk') { state.sel = { type: h.type === 'obj' ? 'obj' : 'char', id: h.item.id }; if (state.stage === 'world' || state.stage === 'blocking') renderInspector(); }
   });
   cv.addEventListener('pointermove', e => {
     const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     if (!plan.drag) { const h = planHit(px, py); cv.style.cursor = h ? (h.type === 'face' ? 'crosshair' : 'grab') : 'default'; return; }
     const [wx, wy] = plan.view.toW(px, py), d = plan.drag, snap = v => Math.round(v * 20) / 20;
     if (d.type === 'char' || d.type === 'obj') { d.item.position[0] = snap(wx); d.item.position[1] = snap(wy); mark(`${d.type}:${d.item.id}:position`, 'you'); }
+    else if (d.type === 'walk') { d.item.to[0] = snap(wx); d.item.to[1] = snap(wy); mark(shotKey(curShot(), 'blocking'), 'you'); }
     else if (d.type === 'face') { d.item.facing = Math.round(deg(Math.atan2(wy - d.item.position[1], wx - d.item.position[0]))); mark(`char:${d.item.id}:facing`, 'you'); }
     else if (d.type === 'cam') {
       const shot = curShot(), subj = findChar(shot.subject) || chars()[0];
@@ -464,7 +557,7 @@ function initPlan() {
         let a = deg(Math.atan2(wy - subj.position[1], wx - subj.position[0])) - (+subj.facing || 0);
         if (shot.framing === 'two_shot' && shot.camera) { const fa = deg(Math.atan2(shot.camera.start.position[1] - shot.camera.start.target[1], shot.camera.start.position[0] - shot.camera.start.target[0])); a = a + (+subj.facing || 0) - (fa - (+shot.azimuth || 0)); }
         while (a > 180) a -= 360; while (a < -180) a += 360;
-        shot.azimuth = Math.round(a); mark(shotKey(shot, 'azimuth'), 'you');
+        shot.azimuth = Math.round(a); mark(shotKey(shot, 'azimuth'), 'you'); dropOverride(shot);
       }
     }
     if (!raf) raf = requestAnimationFrame(() => { raf = 0; solveAll(); drawPlan(); drawViewfinder(); });
@@ -482,7 +575,7 @@ const LEVEL_WORDS = { shoulder: 'camera at shoulder height', hip: 'camera at hip
 const MOOD_WORDS = { high_key: 'bright, soft, low-contrast light', natural: 'natural, motivated light', low_key: 'low-key light, deep shadows, high contrast', noir: 'hard noir light, pools of shadow', silhouette: 'backlit silhouette' };
 const MOOD_PLAIN = { high_key: 'Bright and even', natural: 'Natural', low_key: 'Dark, contrasty', noir: 'Noir', silhouette: 'Silhouette' };
 const TOD_WORDS = { dawn: 'pre-dawn blue', morning: 'morning light', noon: 'midday sun', afternoon: 'afternoon light', golden: 'golden hour', dusk: 'dusk, blue hour', night: 'night', interior: 'interior, practical lights', overcast: 'overcast, soft daylight' };
-const MOVE_WORDS = { push_in: 'slow push in', pull_out: 'slow pull out', dolly_zoom: 'dolly zoom (vertigo effect)', truck_left: 'truck left', truck_right: 'truck right', pan_left: 'pan left', pan_right: 'pan right', tilt_up: 'tilt up', tilt_down: 'tilt down', crane_up: 'crane up', crane_down: 'crane down', orbit_left: 'orbit left around the subject', orbit_right: 'orbit right around the subject', handheld: 'handheld, slight drift' };
+const MOVE_WORDS = { push_in: 'slow push in', pull_out: 'slow pull out', dolly_zoom: 'dolly zoom (vertigo effect)', truck_left: 'truck left', truck_right: 'truck right', pan_left: 'pan left', pan_right: 'pan right', tilt_up: 'tilt up', tilt_down: 'tilt down', crane_up: 'crane up', crane_down: 'crane down', orbit_left: 'orbit left around the subject', orbit_right: 'orbit right around the subject', handheld: 'handheld, slight drift', follow: 'camera travels with the subject', pan_with: 'camera turns to keep the subject in place' };
 function subjName(shot) { const c = findChar(shot.subject); return c ? c.name : (objs().find(o => o.id === shot.subject)?.name || shot.subject); }
 function elevWord(shot) { if (shot.level) return LEVEL_WORDS[shot.level]; if (shot.elevation_deg != null) return `${shot.elevation_deg}° ${shot.elevation_deg >= 0 ? 'above' : 'below'}`; return ELEV_WORDS[shot.elevation] || 'eye level'; }
 function azWord(shot, short) {
@@ -548,6 +641,7 @@ function updateHud() {
   const h = state.hud, parts = [];
   if (h.solve != null) parts.push(`solve <b>${h.solve.toFixed(1)} ms</b>`);
   if (h.frame != null) parts.push(`frame <b>${h.frame.toFixed(1)} ms</b>`);
+  if (h.vis != null) parts.push(`sight lines <b>${h.vis.toFixed(1)} ms</b>`);
   if (h.thumbs) parts.push(`gallery <b>${h.thumbs.n} in ${Math.round(h.thumbs.ms)} ms</b>`);
   if (h.ai) parts.push(`Claude <b>${h.ai.s.toFixed(1)} s</b> (${h.ai.what})`);
   $('#hud').innerHTML = parts.join(' · ');
@@ -555,10 +649,11 @@ function updateHud() {
 function renderRail() {
   const rail = $('#rail'); rail.replaceChildren();
   const O = origins(), count = pre => Object.entries(O).filter(([k, v]) => v === 'you' && pre.some(p => k.startsWith(p))).length;
-  const n = { story: count(['project:']), world: count(['world:', 'obj:']), blocking: count(['char:']), camera: count(['shot:']), light: count(['light:']), deliver: 0 };
+  const n = { story: count(['project:']), world: count(['world:', 'obj:']), blocking: count(['char:']), camera: count(['shot:']), light: count(['light:']), cut: 0, deliver: 0 };
+  const cutErr = cutIssues().filter(i => i.severity === 'error').length;
   STAGES.forEach(([id, label], i) => {
     rail.append(el('button', { 'aria-current': state.stage === id ? 'true' : 'false', title: n[id] ? `${n[id]} choices locked by you` : '', onclick: () => { state.stage = id; state.gallery = null; renderRail(); renderInspector(); } },
-      el('span', { class: 'num', text: i + 1 }), label, n[id] ? el('span', { class: 'n', text: n[id] }) : null));
+      el('span', { class: 'num', text: i + 1 }), label, n[id] ? el('span', { class: 'n', text: n[id] }) : null, id === 'cut' && cutErr ? el('span', { class: 'n warn', title: `${cutErr} cut${cutErr > 1 ? 's break' : ' breaks'} film grammar`, text: '!' + cutErr }) : null));
   });
 }
 
@@ -579,7 +674,12 @@ function select(value, options, onchange) {
 }
 function numIn(value, onchange, step = 0.1, attrs = {}) { return el('input', { type: 'number', step, value: value ?? '', ...attrs, onchange: e => onchange(e.target.value === '' ? null : +e.target.value) }); }
 function textIn(value, onchange, attrs = {}) { return el('input', { type: 'text', value: value ?? '', ...attrs, onchange: e => onchange(e.target.value) }); }
-function setShot(shot, f, v, who = 'you') { if (v == null || v === '') delete shot[f]; else shot[f] = v; mark(shotKey(shot, f), who); changed(); }
+function dropOverride(shot) {
+  if (!shot.camera_override) return;
+  delete shot.camera_override; mark(shotKey(shot, 'camera_override'), null);
+  toast(`${shot.id}: back to Dable's solve (the Blender camera was replaced)`);
+}
+function setShot(shot, f, v, who = 'you') { if (v == null || v === '') delete shot[f]; else shot[f] = v; mark(shotKey(shot, f), who); if (CAM_FIELDS.includes(f)) dropOverride(shot); changed(); }
 // Destructive buttons ask twice in place (the artifact frame refuses window.confirm).
 function confirmBtn(label, again, act, cls = 'btn') {
   const b = el('button', { class: cls }, label);
@@ -610,7 +710,7 @@ function variantPacket(param, value, shot) {
   const G0 = GALLERIES[param];
   if (G0.light) p.light[param] = value;
   else if (G0.world) p.world[param] = value;
-  else { s[param] = value; if (param === 'elevation') { delete s.elevation_deg; delete s.level; } }
+  else { s[param] = value; delete s.camera_override; if (param === 'elevation') { delete s.elevation_deg; delete s.level; } }
   return [p, s];
 }
 function currentValue(param, shot) {
@@ -640,7 +740,7 @@ function applyGalleryPick(param, value, shot, who = 'you') {
   const G0 = GALLERIES[param];
   if (G0.light) { state.packet.light[param] = value; mark(`light:${param}`, who); }
   else if (G0.world) { state.packet.world[param] = value; mark(`world:${param}`, who); }
-  else { shot[param] = value; if (param === 'elevation') { delete shot.elevation_deg; delete shot.level; } mark(shotKey(shot, param), who); }
+  else { shot[param] = value; if (param === 'elevation') { delete shot.elevation_deg; delete shot.level; } mark(shotKey(shot, param), who); dropOverride(shot); }
   state.gallery = null; changed();
 }
 function showMe(param, shot) {
@@ -686,9 +786,10 @@ const SCHEMA = `{"project":{"title":"","logline":"","aspect":"16:9|2.39:1|1.85:1
 "light":{"mood":"${Object.keys(G.MOODS).join('|')}","subject":"character id","key_azimuth":deg,"key_elevation":deg,"key_temp":kelvin,"rim":true},
 "shots":[{"id":"S01","title":"","action":"what happens","intent":"why this shot","duration":s,"framing":"${FRAMINGS.join('|')}","subject":"id","subject2":"id",
  "size":"${Object.keys(G.SIZES).join('|')}","elevation":"${Object.keys(G.ELEVATIONS).join('|')}","azimuth":deg,"lens":mm,"screen":[x,y],"dutch":deg,"side":1,
- "move":{"type":"${MOVES.join('|')}","amount":0..1}}]}
+ "move":{"type":"${MOVES.join('|')}","amount":0..1},"blocking":[{"char":"id","to":[x,y,0],"facing":deg}]}]}
 Units: metres, Z up. position is an object's footprint centre on the floor. facing and rotation are degrees counter-clockwise from +X. A character faces what they look at.
-azimuth: where the camera stands, degrees around the subject from their facing; 0 = in front, +40 = toward the subject's own left. screen: where the subject's eyes sit in frame, 0..1 from the top-left. side: which side of the line between subject and subject2 (two_shot, ots).`;
+azimuth: where the camera stands, degrees around the subject from their facing; 0 = in front, +40 = toward the subject's own left. screen: where the subject's eyes sit in frame, 0..1 from the top-left. side: which side of the line between subject and subject2 (two_shot, ots).
+blocking (optional): who walks during the shot, from their mark to "to", ending facing "facing". Use move "follow" (camera travels with them) or "pan_with" (camera stays and turns) to keep a walking subject framed; a locked-off camera lets them walk out of frame.`;
 function packetForPrompt() { const p = clone(state.packet); delete p._dable; for (const s of p.shots) delete s.camera; return JSON.stringify(p); }
 function lockedList() { return Object.entries(origins()).filter(([, v]) => v === 'you').map(([k]) => k); }
 
@@ -873,7 +974,7 @@ document.addEventListener('paste', e => {
 function renderInspector() {
   if (!state.packet) return;
   const box = $('#inspector'); const y = box.scrollTop; box.replaceChildren();
-  const f = { story: stageStory, world: stageWorld, blocking: stageBlocking, camera: stageCamera, light: stageLight, deliver: stageDeliver }[state.stage];
+  const f = { story: stageStory, world: stageWorld, blocking: stageBlocking, camera: stageCamera, light: stageLight, cut: stageCut, deliver: stageDeliver }[state.stage];
   box.append(...f().filter(Boolean));
   box.scrollTop = y;
 }
@@ -1047,6 +1148,43 @@ function stageBlocking() {
     state.sel = { type: 'char', id }; changed();
   } }, '+ Person')));
   const shot = curShot();
+  if (shot) {
+    out.push(el('h3', {}, `Moves in ${shot.id}`, el('span', { class: 'aside', text: 'from the mark to a new spot, over the shot' })));
+    const setB = bl => { if (bl.length) shot.blocking = bl; else delete shot.blocking; mark(shotKey(shot, 'blocking'), 'you'); changed(); };
+    for (const c of chars()) {
+      const b = (shot.blocking || []).find(x => x.char === c.id);
+      out.push(el('div', { class: 'row' }, el('label', { text: c.name }),
+        el('div', { class: 'pair' }, el('button', { class: 'chip', 'aria-pressed': b ? 'false' : 'true', onclick: () => setB((shot.blocking || []).filter(x => x.char !== c.id)) }, 'Stays'),
+          el('button', { class: 'chip', 'aria-pressed': b ? 'true' : 'false', onclick: () => { if (b) return; const f = rad(c.facing); setB((shot.blocking || []).concat([{ char: c.id, to: [r2(c.position[0] + Math.cos(f) * 1.5), r2(c.position[1] + Math.sin(f) * 1.5), c.position[2] || 0], facing: c.facing }])); } }, 'Walks')),
+        el('span')));
+      if (b) {
+        const upd = (k, v) => { b[k] = v; setB(shot.blocking); };
+        const start = (G.packetAt(state.packet, shot, 0).world.characters || []).find(x => x.id === c.id) || c;
+        (b.path || []).forEach((q, k) => out.push(row(`Turn ${k + 1} x, y`, el('div', { class: 'pair' }, ...[0, 1].map(i => numIn(q[i], v => { const pth = b.path.map(z => z.slice()); pth[k][i] = num(v, 0); upd('path', pth); }, 0.05)),
+          el('button', { class: 'mini', title: 'Remove this turn', onclick: () => { const pth = b.path.filter((_, j) => j !== k); if (pth.length) upd('path', pth); else { delete b.path; setB(shot.blocking); } } }, '×')))));
+        out.push(row('To x, y', el('div', { class: 'pair' }, ...[0, 1].map(i => numIn(b.to[i], v => { const t = b.to.slice(); t[i] = num(v, 0); upd('to', t); }, 0.05)))));
+        out.push(row('Ends facing °', numIn(b.facing ?? c.facing, v => upd('facing', num(v, c.facing)), 5)));
+        const d = shot.duration || 3;
+        out.push(row('Walks from s', el('div', { class: 'pair' }, numIn(r2((b.t0 ?? 0) * d), v => { const t0 = clamp(num(v, 0) / d, 0, 0.95); if (t0 <= 0) delete b.t0; else b.t0 = r2(t0); setB(shot.blocking); }, 0.1, { title: 'Starts walking this many seconds into the shot' }),
+          el('span', { class: 'note', text: 'to' }), numIn(r2((b.t1 ?? 1) * d), v => { const t1 = clamp(num(v, d) / d, 0.05, 1); if (t1 >= 1) delete b.t1; else b.t1 = r2(t1); setB(shot.blocking); }, 0.1, { title: 'Stops walking at this second' }))));
+        out.push(el('div', { class: 'btns', style: 'margin:-2px 0 6px 104px' }, el('button', { class: 'mini', onclick: () => {
+          const pts = [start.position].concat(b.path || [], [b.to]); let best = 0, bi = 0;
+          for (let i = 0; i < pts.length - 1; i++) { const L = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]); if (L > best) { best = L; bi = i; } }
+          const m = [0, 1, 2].map(i => r2(((pts[bi][i] || 0) + (pts[bi + 1][i] || 0)) / 2)); const [ox, oy] = [-(pts[bi + 1][1] - pts[bi][1]), pts[bi + 1][0] - pts[bi][0]]; const k = best ? 0.25 : 0;
+          const pth = (b.path || []).map(z => z.slice()); pth.splice(bi, 0, [r2(m[0] + ox * k), r2(m[1] + oy * k), m[2]]); upd('path', pth);
+        } }, '+ Turn'), el('span', { class: 'note', text: walkNote(shot, c.id) })));
+      }
+    }
+    const carried = chars().filter(c => { const s0 = (G.packetAt(state.packet, shot, 0).world.characters || []).find(x => x.id === c.id); return s0 && Math.hypot(s0.position[0] - c.position[0], s0.position[1] - c.position[1]) > 0.01; });
+    if (carried.length || shot.reset_marks) out.push(el('p', { class: 'note' }, shot.reset_marks ? 'Everyone starts this shot back on their first marks.' : `${carried.map(c => c.name).join(', ')} start${carried.length === 1 ? 's' : ''} where an earlier shot left ${carried.length === 1 ? 'them' : 'them'}.`, ' ',
+      el('label', { class: 'toggle' }, el('input', { type: 'checkbox', checked: !!shot.reset_marks, onchange: e => { if (e.target.checked) shot.reset_marks = true; else delete shot.reset_marks; mark(shotKey(shot, 'reset_marks'), 'you'); changed(); } }), 'Back to first marks')));
+    if (shot.blocking) {
+      const tracked = ['follow', 'pan_with'].includes(shot.move?.type);
+      out.push(el('p', { class: 'note' + (tracked ? '' : ' warn'), text: tracked ? `The camera ${MOVE_WORDS[shot.move.type]}, so ${subjName(shot)} stays where you placed them in the frame. Drag the faded mark on the plan to change where they end.` : `The camera is not tracking, so ${subjName(shot)} can walk out of frame. Choose a camera that follows:` }));
+      if (!tracked) out.push(el('div', { class: 'btns' }, ...[['follow', 'Camera travels with them'], ['pan_with', 'Camera turns with them']].map(([k, t]) => el('button', { class: 'mini', onclick: () => setShot(shot, 'move', { type: k, amount: 0.3 }) }, t))));
+      out.push(el('p', { class: 'note', text: 'Press play under the viewfinder to watch the walk.' }));
+    }
+  }
   if (shot && shot.subject2) {
     const a = findChar(shot.subject), b = findChar(shot.subject2);
     if (a && b && shot.camera) {
@@ -1055,6 +1193,12 @@ function stageBlocking() {
     }
   }
   return out;
+}
+function walkNote(shot, cid) {
+  const W = typeof G.walkInfo === 'function' ? (G.walkInfo(shot, state.packet) || []).find(w => w.char === cid) : null;
+  if (!W) return '';
+  const v = W.speed;
+  return `${r2(W.length)} m in ${r2(W.seconds)} s · ${r2(v)} m/s${v > 2.5 ? ', that is running' : v < 0.3 ? ', very slow' : v > 1.8 ? ', brisk' : ''}`;
 }
 function screenDirection(shot) {
   const c = findChar(shot.subject); if (!c || !shot.camera) return 'toward camera';
@@ -1069,6 +1213,14 @@ function stageCamera() {
   out.push(el('h2', { text: shot ? `Camera · ${shot.id}` : 'Camera' }));
   if (!shot) { out.push(el('p', { class: 'lede', text: 'No shots yet. Add one from the strip, or let the interview build them.' })); return out; }
   out.push(el('p', { class: 'lede', text: 'Drag the ring in the frame to place the eyes. "Show me" draws each option from this scene; pick by looking.' }));
+  const V = visOf(shot);
+  if (V && V.verdict && V.verdict !== 'clear') {
+    out.push(el('div', { class: 'note ' + (V.verdict === 'blocked' ? 'bad' : 'warn') }, el('b', { text: V.verdict === 'blocked' ? 'Blocked. ' : 'Partly blocked. ' }), V.sentence || '', ' ',
+      el('button', { class: 'mini', disabled: state.busy.clear, onclick: () => clearView(shot) }, 'Find a clear view')));
+    if (state.clearMsg && state.clearMsg.shotId === shot.id) out.push(el('p', { class: 'note', text: state.clearMsg.text }));
+  }
+  if (shot.camera_override) out.push(el('div', { class: 'note warn' }, el('b', { text: 'Camera set in Blender. ' }), `It stays exactly where you put it (${r2(shot.camera_override.lens)} mm); ${subjName(shot)}'s eyes land at ${shot.camera ? shot.camera.start.screen.map(v => Math.round(v * 100) + '%').join(', ') : '?'}. Changing size, angle, lens or the ring hands the shot back to Dable. `,
+    el('button', { class: 'mini', onclick: () => { dropOverride(shot); changed(); } }, 'Back to Dable’s solve')));
   const K = f => shotKey(shot, f);
   const S = (f, v) => setShot(shot, f, v);
   out.push(row('Title', textIn(shot.title, v => S('title', v)), K('title')));
@@ -1092,6 +1244,13 @@ function stageCamera() {
   if (!['ots', 'pov'].includes(shot.framing)) gal('azimuth', 'Around °', numIn(shot.azimuth, v => S('azimuth', clamp(num(v, 0), -180, 180)), 5));
   gal('lens', 'Lens mm', numIn(shot.lens, v => S('lens', clamp(num(v, 35), 8, 400)), 1));
   gal('screen', 'Frame x,y', el('div', { class: 'pair' }, ...[0, 1].map(i => numIn((shot.screen || shot.camera?.start.screen || [0.5, 0.4])[i], v => { const s = (shot.screen || shot.camera.start.screen).slice(); s[i] = clamp(num(v, 0.5), 0.02, 0.98); S('screen', s); }, 0.01))));
+  if (['two_shot', 'ots'].includes(shot.framing) && shot.subject2) {
+    const nm2 = findChar(shot.subject2)?.name || shot.subject2;
+    const cur2 = shot.screen2 || shot.camera?.start.screen2 || [shot.framing === 'ots' ? 0.12 : 0.3, 0.4];
+    out.push(row(`${nm2} x,y`, el('div', { class: 'pair' }, ...[0, 1].map(i => numIn(cur2[i], v => { const s2 = cur2.slice(); s2[i] = clamp(num(v, 0.5), -0.2, 1.2); if (!shot.screen) shot.screen = shot.camera.start.screen.slice(); S('screen2', s2); }, 0.01)),
+      shot.screen2 ? el('button', { class: 'mini', title: 'Let Dable place them', onclick: () => S('screen2', null) }, 'Auto') : null), K('screen2')));
+    out.push(el('p', { class: 'note', style: 'margin:-2px 0 6px 104px', text: shot.screen2 ? `Both people are placed exactly: ${subjName(shot)} on the big ring, ${nm2} on the small one. Lens and position follow.` : `Drag ${nm2}'s small ring to place both people exactly.` }));
+  }
   gal('dutch', 'Tilt °', numIn(shot.dutch || 0, v => S('dutch', num(v, 0) || null), 1));
   out.push(row('Move', el('div', { class: 'pair' }, select(shot.move?.type || 'static', MOVES.map(m => [m, m === 'static' ? 'Locked off' : MOVE_WORDS[m]]), v => S('move', v === 'static' ? null : { type: v, amount: shot.move?.amount ?? 0.3 })),
     numIn(shot.move?.amount ?? 0.3, v => shot.move && S('move', { ...shot.move, amount: clamp(num(v, 0.3), 0, 1) }), 0.05, { title: 'How far, 0 to 1', style: 'max-width:70px' })), K('move')));
@@ -1147,6 +1306,172 @@ function stageLight() {
   return out;
 }
 
+// ---------------------------------------------------------------- visibility
+// DableVis (visibility.js) casts rays from the camera to the subject against every other body and set piece.
+const VIS = () => globalThis.DableVis || null;
+const visCache = new Map();
+function visOf(shot) {
+  const v = VIS(); if (!v || !shot || !shot.camera) return null;
+  const c = { ...shot }; delete c.camera;
+  const key = JSON.stringify([state.packet.world, c, (state.packet.shots || []).map(s => s.blocking ? [s.id, s.blocking, s.reset_marks] : s.id)]);
+  const hit = visCache.get(shot.id);
+  if (hit && hit.key === key) return hit.res;
+  let res = null; const t0 = performance.now();
+  try { res = v.check(shot, state.packet, { solved: shot.camera }); } catch (e) { console.warn('visibility failed', e); }
+  state.hud.vis = performance.now() - t0;
+  visCache.set(shot.id, { key, res });
+  return res;
+}
+function clearView(shot) {
+  const v = VIS(); if (!v) return;
+  const lockedF = new Set(CAM_FIELDS.filter(f => locked(shotKey(shot, f))));
+  const t0 = performance.now();
+  let r = null;
+  try { r = v.findClearView(shot, state.packet, { locked: lockedF }); } catch (e) { console.warn(e); }
+  const ms = performance.now() - t0;
+  if (!r || !r.patch) { state.clearMsg = { shotId: shot.id, text: `No clear view within small changes${r && r.reason ? ' (' + r.reason + ')' : ''}. Move the blocker in the plan, or unlock a field you locked.` }; renderInspector(); return; }
+  for (const [f, val] of Object.entries(r.patch)) { if (val == null) delete shot[f]; else shot[f] = clone(val); mark(shotKey(shot, f), 'ai'); }
+  dropOverride(shot);
+  state.clearMsg = { shotId: shot.id, text: `Changed ${Object.keys(r.patch).map(f => f.replace('_', ' ')).join(', ')} to clear the view (searched in ${ms.toFixed(0)} ms). Undo by setting it back; it is marked as a proposal, not locked.` };
+  changed();
+}
+
+// ---------------------------------------------------------------- cut: film grammar across shots
+// DableGrammar (grammar.js) checks every cut and can cover and cut a dialogue scene.
+const GR = () => globalThis.DableGrammar || null;
+let cutCache = { key: null, issues: [], ms: 0 };
+function cutIssues() {
+  const g = GR(); if (!g || !state.packet || (state.packet.shots || []).length < 2) return [];
+  const key = JSON.stringify([state.packet.world, state.packet.shots.map(s => { const c = { ...s }; delete c.camera; return c; })]);
+  if (cutCache.key !== key) {
+    const t0 = performance.now();
+    let issues = [];
+    try { issues = g.checkCuts(state.packet) || []; } catch (e) { console.warn('checkCuts failed', e); }
+    cutCache = { key, issues, ms: performance.now() - t0 };
+  }
+  return cutCache.issues;
+}
+function dialogue() { return state.packet.dialogue || (state.packet.dialogue = []); }
+function nextLineId() { let i = dialogue().length + 1, id; do { id = `L${i++}`; } while (dialogue().some(l => l.id === id)); return id; }
+function parseDialogue(text) {
+  const names = new Map(chars().flatMap(c => [[c.name.toLowerCase(), c.id], [c.id.toLowerCase(), c.id]]));
+  const out = [];
+  for (const raw of String(text).split(/\n+/)) {
+    const m = raw.match(/^\s*([A-Za-z][\w .'-]{0,30}?)\s*(?:\(([^)]*)\))?\s*[:]\s*(.+)$/);
+    if (!m) continue;
+    const id = names.get(m[1].trim().toLowerCase());
+    if (!id) continue;
+    const note = (m[2] || '').toLowerCase();
+    const beat = /tense|angry|sharp/.test(note) ? 'tense' : /turn|realis|beat/.test(note) ? 'turn' : /quiet|soft|whisper/.test(note) ? 'quiet' : null;
+    out.push({ speaker: id, text: m[3].trim(), ...(beat ? { beat } : {}) });
+  }
+  return out;
+}
+function applyFix(fix) {
+  const shot = state.packet.shots.find(s => s.id === fix.shotId); if (!shot) return;
+  for (const [f, v] of Object.entries(fix.patch || {})) { if (v == null) delete shot[f]; else shot[f] = clone(v); mark(shotKey(shot, f), 'you'); }
+  if (Object.keys(fix.patch || {}).some(f => CAM_FIELDS.includes(f))) dropOverride(shot);
+  state.shotId = shot.id; changed(); toast(`${shot.id}: ${fix.label}`);
+}
+function useCut(shots, mode) {
+  const P = state.packet;
+  const fresh = clone(shots).map(s => { delete s.camera; return s; });
+  const taken = new Set(P.shots.map(s => s.id));
+  if (mode === 'replace') { const old = P.shots.filter(s => s.line != null).map(s => s.id); old.forEach(id => taken.delete(id)); }
+  for (const s of fresh) { if (taken.has(s.id)) { let i = 1, id; do { id = `C${String(i++).padStart(2, '0')}`; } while (taken.has(id)); s.id = id; } taken.add(s.id); }
+  if (mode === 'replace') {
+    const at = P.shots.findIndex(s => s.line != null);
+    const kept = P.shots.filter(s => s.line == null);
+    kept.splice(at < 0 ? kept.length : Math.min(at, kept.length), 0, ...fresh);
+    P.shots = kept;
+  } else P.shots.push(...fresh);
+  for (const s of fresh) for (const f of ['framing', 'subject', 'subject2', 'size', 'azimuth', 'lens', 'duration']) if (s[f] != null) mark(shotKey(s, f), 'ai');
+  state.cut = null; state.shotId = fresh[0]?.id || state.shotId;
+  state.packet = Object.assign(state.packet, normalize(state.packet));
+  changed(); toast(`${fresh.length} shots from the dialogue`);
+}
+function editListZip() {
+  const g = GR(), P = exportPacket();
+  return zip([{ name: 'cut.edl', data: g.edl(P) }, { name: 'cut.otio', data: g.otio(P) }]);
+}
+function stageCut() {
+  const out = [], g = GR();
+  out.push(el('h2', { text: 'Cut' }), el('p', { class: 'lede', text: 'Shots only work in order. Dable checks every cut the way an editor would (the line, jump cuts, which way people move and look) and can cover and cut a dialogue scene for you.' }));
+  if (!g) { out.push(el('p', { class: 'note warn', text: 'The film-grammar module did not load in this view.' })); return out; }
+  const P = state.packet, shots = P.shots || [];
+  // ---- continuity at each cut
+  const issues = cutIssues();
+  out.push(el('h3', {}, 'Every cut', el('span', { class: 'aside', text: shots.length > 1 ? `${shots.length - 1} cuts · checked in ${cutCache.ms.toFixed(1)} ms` : 'needs two shots' })));
+  if (shots.length > 1 && !issues.length) out.push(el('p', { class: 'note ok', text: 'No grammar problems at any cut.' }));
+  const byCut = new Map();
+  for (const it of issues) { const k = (it.cut || []).join('→'); if (!byCut.has(k)) byCut.set(k, []); byCut.get(k).push(it); }
+  for (const [k, list] of byCut) {
+    const [a, b] = k.split('→');
+    const box = el('div', { class: 'cutbox' }, el('button', { class: 'cutlabel', onclick: () => selectShot(b), title: `Go to ${b}` }, `${a} → ${b}`));
+    for (const it of list) {
+      box.append(el('div', { class: 'issue', 'data-sev': it.severity },
+        el('b', { text: it.title }), el('p', { text: it.detail }),
+        (it.fixes || []).length ? el('div', { class: 'btns' }, ...(it.fixes || []).map(fx => el('button', { class: 'mini', onclick: () => applyFix(fx) }, fx.label))) : null));
+    }
+    out.push(box);
+  }
+  // ---- dialogue
+  const D = dialogue();
+  out.push(el('h3', {}, 'Dialogue', el('span', { class: 'aside', text: D.length ? `${D.length} lines` : 'type or paste lines' })));
+  const people = chars().map(c => [c.id, c.name]);
+  for (const l of D) {
+    out.push(el('div', { class: 'line-row' },
+      select(l.speaker, people, v => { l.speaker = v; changed(); }),
+      el('input', { type: 'text', value: l.text, 'aria-label': 'Line', onchange: e => { l.text = e.target.value; changed({ quiet: true }); } }),
+      select(l.beat || 'neutral', BEATS, v => { if (v === 'neutral') delete l.beat; else l.beat = v; changed(); }),
+      el('button', { class: 'mini', title: 'Remove this line', onclick: () => { state.packet.dialogue = D.filter(x => x !== l); changed(); } }, '×')));
+  }
+  out.push(el('div', { class: 'btns' },
+    el('button', { class: 'mini', disabled: !people.length, onclick: () => { const last = D[D.length - 1]; const who = last ? (chars().find(c => c.id !== last.speaker) || chars()[0]).id : chars()[0].id; D.push({ id: nextLineId(), speaker: who, text: '' }); changed(); } }, '+ Line')));
+  const paste = el('textarea', { rows: 4, placeholder: chars().slice(0, 2).map((c, i) => `${c.name}: ${i ? 'And the answer.' : 'A line of dialogue.'}`).join('\n') });
+  out.push(el('details', {}, el('summary', { text: 'Paste a dialogue' }), paste,
+    el('div', { class: 'btns' }, el('button', { class: 'mini', onclick: () => {
+      const got = parseDialogue(paste.value);
+      if (!got.length) { toast('No lines found. Write them as NAME: line'); return; }
+      for (const l of got) D.push({ id: nextLineId(), ...l });
+      changed(); toast(`${got.length} lines added`);
+    } }, 'Add these lines'), el('span', { class: 'note', text: 'One line each, as NAME: line. "(tense)" or "(quiet)" after the name sets the beat.' }))));
+  // ---- cover and cut
+  if (D.length && chars().length >= 1) {
+    out.push(el('h3', {}, 'Cover and cut', el('span', { class: 'aside', text: 'idioms, not guesses' })));
+    out.push(el('p', { class: 'note', text: 'Dable sets up the standard coverage on one side of the line (wide, two-shot, over each shoulder, singles, close-ups), then picks a shot for each line: open wide, keep the speaker in view, avoid jump cuts, go tighter on tense beats, cut to the listener when it lands.' }));
+    out.push(el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => {
+      const t0 = performance.now();
+      try { state.cut = { ...g.autoEdit(state.packet, D, {}), ms: performance.now() - t0 }; }
+      catch (e) { state.cut = null; toast(e.message || 'Could not cut this dialogue'); }
+      renderInspector();
+    } }, state.cut ? 'Cut it again' : 'Cover and cut this dialogue')));
+    const C = state.cut;
+    if (C && Array.isArray(C.shots)) {
+      const prev = clone(state.packet); delete prev._dable; prev.shots = clone(C.shots);
+      const errs = (() => { try { return g.checkCuts(prev).filter(i => i.severity === 'error').length; } catch { return null; } })();
+      const total = C.shots.reduce((a, s) => a + (+s.duration || 0), 0);
+      out.push(el('p', { class: 'note', text: `${C.shots.length} shots · ${total.toFixed(1)} s · ${errs === 0 ? 'no grammar errors' : errs == null ? 'not checked' : errs + ' grammar errors'} · ${C.ms.toFixed(0)} ms` }));
+      const grid = el('div', { class: 'gallery cutlist' });
+      for (const s of C.shots.slice(0, 40)) {
+        const line = D.find(l => l.id === s.line);
+        grid.append(el('div', { class: 'opt' }, el('img', { src: renderStill(s, prev, 280), alt: s.id }),
+          el('div', { class: 'cap' }, `${SIZE_PLAIN[s.size] || s.size} · ${(chars().find(c => c.id === s.subject) || {}).name || s.subject}`, el('small', { text: `${(+s.duration).toFixed(1)} s · ${line ? '“' + line.text.slice(0, 60) + (line.text.length > 60 ? '…' : '') + '”' : s.action || ''}` }))));
+      }
+      out.push(grid);
+      out.push(el('div', { class: 'btns' },
+        confirmBtn(shots.some(s => s.line != null) ? 'Use this cut (replaces the last one)' : 'Use this cut', 'Click again to replace the dialogue shots', () => useCut(C.shots, 'replace'), 'btn primary'),
+        el('button', { class: 'btn', onclick: () => useCut(C.shots, 'append') }, 'Add after my shots'),
+        el('button', { class: 'mini', onclick: () => { state.cut = null; renderInspector(); } }, 'Discard')));
+    }
+  }
+  // ---- edit list
+  out.push(el('h3', {}, 'Edit list', el('span', { class: 'aside', text: 'for Resolve, Premiere or Blender' })));
+  out.push(el('div', { class: 'btns' }, el('button', { class: 'btn', disabled: !caps.downloads || shots.length < 1, onclick: () => save_(`${slugTitle()}_edit.zip`, editListZip()) }, 'EDL + OTIO', el('span', { class: 'k', text: '.zip' }))));
+  out.push(el('p', { class: 'note', text: 'Each event points at renders/<shot>.mp4, the files the Blender kit renders. Both lists are also in the kit.' }));
+  return out;
+}
+
 // ---------------------------------------------------------------- compile: prompts
 const LOOSE = { ECU: 'CU', CU: 'MCU', MCU: 'MS', MS: 'COWBOY', COWBOY: 'MWS', MWS: 'FS', FS: 'WS', WS: 'EWS', EWS: 'EWS', INSERT: 'INSERT' };
 // ---------------------------------------------------------------- camera report (numbers straight from the solver)
@@ -1175,6 +1500,8 @@ function cameraReport(shot) {
     const N = +shot.focus.fstop || 2.8, d = dofRange(c.lens, N, c.distance);
     rows.push(['Focus', `f/${N} at ${r2(c.distance)} m · sharp ${r2(d.near)}–${d.far === Infinity ? '∞' : r2(d.far)} m · hyperfocal ${r2(d.hyper)} m (CoC ${COC_MM} mm)`]);
   } else rows.push(['Focus', 'deep focus (depth of field off in Blender)']);
+  const ww = walkWords(shot); if (ww.length) rows.push(['Blocking', ww.join(' · ')]);
+  if (shot.camera_override) rows.push(['Set in Blender', 'camera placed by hand in Blender; Dable keeps it exactly']);
   if (e) {
     const travel = Math.hypot(...e.position.map((v, i) => v - c.position[i]));
     let pan = e.yaw - c.yaw; while (pan > 180) pan -= 360; while (pan < -180) pan += 360;
@@ -1211,6 +1538,7 @@ function compilePrompt(shot, { tool = 'generic', loose = false } = {}) {
   const lines = [];
   lines.push(`${SIZE_WORDS[size]} of ${shot.framing === 'insert' ? subjName(shot) : people.join(' and ') || subjName(shot)}${shot.framing === 'ots' ? `, over ${findChar(shot.subject2)?.name}'s shoulder` : ''}${shot.framing === 'pov' ? `, seen from ${findChar(shot.subject2)?.name}'s eyes` : ''}.`);
   if (shot.action) lines.push(`${shot.action}.`);
+  const ww = walkWords(shot); if (ww.length) lines.push(`${ww.join('; ')} during the shot.`);
   lines.push(`Camera ${elevWord(shot)}, ${azWord(shot)}; ${lensWord(c ? c.lens : shot.lens)} (${Math.round(c ? c.lens : shot.lens)} mm on full frame).`);
   lines.push(`Composition: ${subjName(shot)} ${placeWord(c?.screen || shot.screen)}; facing ${screenDirection(shot)}.${shot.dutch ? ` Dutch tilt ${Math.abs(shot.dutch)}°.` : ''}`);
   lines.push(`Camera move: ${shot.move ? MOVE_WORDS[shot.move.type] : 'locked off, no movement'}.${shot.focus?.dof ? ` Shallow depth of field, about f/${shot.focus.fstop}, focus on the eyes.` : ''}`);
@@ -1234,8 +1562,112 @@ Contract for ${shot.id}${shot.title ? ` (${shot.title})` : ''}:
 5. Lens feel: ${lensWord(shot.lens)}.
 6. Move: ${shot.move ? MOVE_WORDS[shot.move.type] : 'none, camera locked off'}.
 7. Light: ${MOOD_WORDS[state.packet.light.mood]}, ${keyWord(state.packet.light)}.
-8. Nothing extra: no added people, objects, cuts or text.
+8. Nothing extra: no added people, objects, cuts or text.${walkWords(shot).length ? `
+9. Movement: ${walkWords(shot).join('; ')}; nobody else moves from their mark.` : ''}
 Reply as JSON: {"items":[{"n":1,"pass":true,"seen":"","t":"0:00"}],"fixable_by_reframe":true,"regenerate_because":""}`;
+}
+
+// ---------------------------------------------------------------- storyboard and animatic
+function drawShotFrame(ctx, shot, x, y, w, t, r = thumbRenderer()) {
+  const solved = shot.camera; if (!solved) return 0;
+  const h = Math.round(w / solved.aspect);
+  r.setSize(w, h, false);
+  r.render(poseCast(sceneFor(state.packet, $('#flatToggle')?.checked), state.packet, shot, t), threeCamera(G.cameraAt(solved, t, shot, state.packet), solved.aspect));
+  ctx.drawImage(r.domElement, x, y, w, h);
+  return h;
+}
+function wrapLines(ctx, text, maxW, maxLines) {
+  const words = String(text || '').split(/\s+/).filter(Boolean), lines = [];
+  let line = '';
+  for (const w of words) {
+    const t = line ? line + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = w; } else line = t;
+  }
+  if (line) lines.push(line);
+  if (lines.length > maxLines) { lines.length = maxLines; lines[maxLines - 1] = lines[maxLines - 1].replace(/\s*\S*$/, '') + '…'; }
+  return lines;
+}
+const fontFamily = () => (getComputedStyle(document.body).getPropertyValue('--font') || '').trim() || 'sans-serif';
+// One sheet, a panel per shot: the opening frame, the closing frame for anything that moves, and the numbers.
+async function storyboardCanvas() {
+  try { await document.fonts.ready; } catch { /* draw with what we have */ }
+  const P = state.packet, shots = P.shots.filter(s => s.camera), F = fontFamily();
+  const fps = Math.trunc(+(P.project.fps ?? 24)), frames = new Map(G.shotFrames(P).map(([s, a]) => [s.id, a]));
+  const cols = shots.length <= 4 ? 2 : 3, pw = 480, gut = 28, ih = Math.round(pw / aspect()), capH = 112, top = 128;
+  const W = cols * pw + (cols + 1) * gut, rows = Math.max(1, Math.ceil(shots.length / cols)), H = top + rows * (ih + capH + gut) + 36;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d'), ink = '#1b1c1f', mute = '#66655f', tally = '#e5322d';
+  g.fillStyle = '#f3f1ec'; g.fillRect(0, 0, W, H);
+  g.fillStyle = ink; g.font = `700 34px ${F}`; g.fillText(P.project.title, gut, 58);
+  g.font = `400 16px ${F}`; g.fillStyle = mute;
+  wrapLines(g, P.project.logline, W * 0.62, 2).forEach((l, i) => g.fillText(l, gut, 88 + i * 20));
+  const total = shots.reduce((a, s) => a + s.duration, 0);
+  const info = `${shots.length} shots · ${r2(total)} s · ${P.project.aspect} · ${fps} fps`;
+  g.textAlign = 'right'; g.fillText(info, W - gut, 58); g.textAlign = 'left';
+  shots.forEach((s, i) => {
+    const x = gut + (i % cols) * (pw + gut), y = top + Math.floor(i / cols) * (ih + capH + gut);
+    drawShotFrame(g, s, x, y, pw, 0);
+    const moves = !!(s.camera.end || s.blocking);
+    if (moves) {
+      const iw = Math.round(pw / 3), ihh = Math.round(iw / aspect()), ix = x + pw - iw - 8, iy = y + ih - ihh - 8;
+      g.fillStyle = '#fff'; g.fillRect(ix - 2, iy - 2, iw + 4, ihh + 4);
+      drawShotFrame(g, s, ix, iy, iw, 1);
+      g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(ix, iy, 34, 18); g.fillStyle = '#fff'; g.font = `600 12px ${F}`; g.fillText('END', ix + 5, iy + 13);
+    }
+    g.strokeStyle = '#c9c6bd'; g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, pw - 1, ih - 1);
+    g.fillStyle = tally; g.fillRect(x, y, 52, 24); g.fillStyle = '#fff'; g.font = `700 14px ${F}`; g.fillText(s.id, x + 8, y + 17);
+    const c = s.camera.start, ty = y + ih + 24;
+    g.fillStyle = ink; g.font = `700 16px ${F}`;
+    g.fillText(`${SIZE_PLAIN[s.size] || s.size} (${s.size}) · ${r2(c.lens)} mm · ${s.duration} s`, x, ty);
+    g.fillStyle = mute; g.font = `400 13px ${F}`;
+    g.fillText(`${elevWord(s)} · ${s.move ? MOVE_WORDS[s.move.type] : 'locked off'}${s.camera_override ? ' · set in Blender' : ''} · TC ${tc(frames.get(s.id) || 1, fps)}`, x, ty + 19);
+    g.fillStyle = ink; g.font = `400 14px ${F}`;
+    const text = [s.title, s.action].filter(Boolean).join(': ') + (walkWords(s).length ? ` (${walkWords(s).join('; ')})` : '');
+    wrapLines(g, text, pw, 3).forEach((l, k) => g.fillText(l, x, ty + 41 + k * 18));
+  });
+  g.fillStyle = mute; g.font = `400 12px ${F}`;
+  g.fillText(`Dable storyboard · every frame rendered from the plan · ${new Date().toISOString().slice(0, 10)}`, gut, H - 14);
+  return cv;
+}
+const canvasBlob = (cv, type = 'image/png') => new Promise((res, rej) => cv.toBlob(b => b ? res(b) : rej(new Error('Could not draw the sheet')), type));
+async function saveStoryboard() { await save_(`${slugTitle()}_storyboard.png`, await canvasBlob(await storyboardCanvas())); }
+// Every shot played at its real length, moves and walks included, slate burned in.
+async function recordAnimatic() {
+  const P = state.packet, shots = P.shots.filter(s => s.camera); if (!shots.length) return;
+  const types = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const type = types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  if (!type) throw new Error('This browser cannot record video');
+  const fps = Math.trunc(+(P.project.fps ?? 24)), F = fontFamily();
+  const W = 960, H = Math.round(W / aspect() / 2) * 2;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H; const g = cv.getContext('2d');
+  const r = makeRenderer(document.createElement('canvas'), true); r.setPixelRatio(1);
+  const starts = []; let acc = 0; for (const s of shots) { starts.push(acc); acc += s.duration; }
+  const total = acc, frames = new Map(G.shotFrames(P).map(([s, a]) => [s.id, a]));
+  const rec = new MediaRecorder(cv.captureStream(fps), { mimeType: type, videoBitsPerSecond: 6e6 }), parts = [];
+  rec.ondataavailable = e => e.data.size && parts.push(e.data);
+  const done = new Promise(res => (rec.onstop = res));
+  rec.start(500);
+  const t0 = performance.now();
+  await new Promise(resolve => {
+    const step = now => {
+      const el_ = Math.min((now - t0) / 1000, total - 1e-6);
+      let i = starts.length - 1; while (i > 0 && starts[i] > el_) i--;
+      const s = shots[i], t = clamp((el_ - starts[i]) / s.duration, 0, 1);
+      g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+      drawShotFrame(g, s, 0, Math.round((H - W / s.camera.aspect) / 2), W, t, r);
+      const f = (frames.get(s.id) || 1) + Math.floor(t * s.duration * fps);
+      g.fillStyle = 'rgba(0,0,0,.55)'; g.fillRect(0, H - 30, W, 30);
+      g.fillStyle = '#fff'; g.font = `600 15px ${F}`;
+      g.fillText(`${s.id}  ${tc(f, fps)}  ${s.size} · ${r2(G.cameraAt(s.camera, t, s, P).lens)} mm${s.move ? ' · ' + MOVE_WORDS[s.move.type] : ''}`, 12, H - 10);
+      g.textAlign = 'right'; g.fillText(P.project.title, W - 12, H - 10); g.textAlign = 'left';
+      state.busy.animatic = `Recording the animatic… ${Math.floor(el_)} of ${Math.ceil(total)} s`;
+      const n = document.querySelector('[data-busy="animatic"]'); if (n) n.textContent = state.busy.animatic;
+      if ((now - t0) / 1000 < total) requestAnimationFrame(step); else resolve();
+    };
+    requestAnimationFrame(step);
+  });
+  rec.stop(); await done; r.dispose();
+  await save_(`${slugTitle()}_animatic.webm`, new Blob(parts, { type: 'video/webm' }));
 }
 
 // ---------------------------------------------------------------- export: zip kit
@@ -1271,6 +1703,12 @@ function promptsMd(opts) {
   for (const s of P.shots) out.push(`## ${s.id} ${s.title || ''}`.trim(), '', '```', compilePrompt(s, opts), '```', '', '**Check the take**', '', '```', qaPrompt(s), '```', '');
   return out.join('\n');
 }
+const NEGATIVE = 'cut, scene change, extra people, text, captions, watermark, camera shake, warped faces, extra limbs, flicker';
+function promptsJson() {
+  const out = {};
+  for (const s of state.packet.shots) out[s.id] = { positive: compilePrompt(s, { tool: 'generic' }).split('\n').filter(l => l && !l.startsWith('Measured:')).join(' '), negative: NEGATIVE };
+  return JSON.stringify(out, null, 1);
+}
 function slugTitle() { return slug(state.packet.project.title, 'dable'); }
 async function save_(filename, data) {
   if (!caps.downloads) { toast('Saving files is not available in this view'); return; }
@@ -1283,6 +1721,7 @@ What is here
   dable_scene.py   Blender script with your plan inside. It is also an add-on (File > Import > Dable shot packet).
   packet.json      The plan itself: world, people, light, shots and what you locked.
   prompts.md       One prompt per shot for image/video models, and a checklist to grade each take.
+  storyboard.png   One panel per shot: opening frame, closing frame for moves and walks, size, lens, timecode.
   camera_report.md Exact numbers per shot: frames and timecode, lens and view angle, camera and target
                    position, height, pan/tilt, focus range, move distance and speed, light rig.
 
@@ -1295,6 +1734,12 @@ Render previz and control passes (beauty, depth, lines, mask, normal)
   blender -b -P dable_scene.py -- --out renders --engine CYCLES --samples 16
   Options: --shots S01,S03  --frames first|ends|all  --passes beauty,depth  --save-blend
 
+Back to Dable after editing in Blender
+  Move cameras, props or people, then File > Export > Dable shot packet (.json), or:
+  blender -b dable_previz.blend -P dable_scene.py -- --export-packet edited.json
+  Open the file in Dable: Story > Start over or open a file > Open a packet. Moved cameras come back as "set in Blender",
+  moved props and people as new marks, all locked as yours.
+
 Real models instead of boxes
   Put a .glb/.fbx/.obj next to dable_scene.py and name it in the object's "Model file" field in Dable,
   or pick a Poly Haven model (downloaded on build). Each model is fitted to its box, so cameras stay right.
@@ -1306,13 +1751,17 @@ Final pixels
   reframe in Dable's Deliver > Conform, and regenerate only what a reframe cannot fix.
 `;
 async function exportKit(opts) {
+  const sheet = new Uint8Array(await (await canvasBlob(await storyboardCanvas())).arrayBuffer());
   const files = [
+    { name: 'storyboard.png', data: sheet },
     { name: 'dable_scene.py', data: bridgeWithPacket() },
     { name: 'packet.json', data: JSON.stringify(exportPacket(), null, 1) },
     { name: 'prompts.md', data: promptsMd(opts) },
     { name: 'camera_report.md', data: cameraReportMd() },
     { name: 'README.txt', data: README(state.packet.project.title) },
+    { name: 'prompts.json', data: promptsJson() },
   ];
+  if (GR() && state.packet.shots.length) { const P = exportPacket(); files.push({ name: 'cut.edl', data: GR().edl(P) }, { name: 'cut.otio', data: GR().otio(P) }); }
   await save_(`${slugTitle()}_blender_kit.zip`, zip(files));
 }
 
@@ -1443,7 +1892,10 @@ function stageDeliver() {
     el('button', { class: 'btn', disabled: !caps.downloads, onclick: () => save_(`${slugTitle()}.packet.json`, JSON.stringify(exportPacket(), null, 1)) }, 'Packet', el('span', { class: 'k', text: '.json' })),
     el('button', { class: 'btn', disabled: !caps.downloads, onclick: () => save_(`${slugTitle()}_prompts.md`, promptsMd({ tool: cf.tool, loose: cf.loose })) }, 'Prompts', el('span', { class: 'k', text: '.md' })),
     el('button', { class: 'btn', disabled: !caps.downloads, onclick: () => save_(`${slugTitle()}_camera_report.md`, cameraReportMd()) }, 'Camera report', el('span', { class: 'k', text: '.md' })),
-    el('button', { class: 'btn', disabled: !caps.downloads || !shot, onclick: () => save_(`${shot.id}_frame.jpg`, dataUrlBlob(renderStill(shot, null, 1280))) }, 'This frame', el('span', { class: 'k', text: '.jpg' }))));
+    el('button', { class: 'btn', disabled: !caps.downloads || !shot, onclick: () => save_(`${shot.id}_frame.jpg`, dataUrlBlob(renderStill(shot, null, 1280))) }, 'This frame', el('span', { class: 'k', text: '.jpg' })),
+    el('button', { class: 'btn', disabled: !caps.downloads || state.busy.board, onclick: () => run('board', saveStoryboard) }, 'Storyboard', el('span', { class: 'k', text: '.png' })),
+    el('button', { class: 'btn', disabled: !caps.downloads || state.busy.animatic, onclick: () => run('animatic', recordAnimatic) }, 'Animatic', el('span', { class: 'k', text: '.webm' }))));
+  if (state.busy.animatic) out.push(el('p', { class: 'note', 'data-busy': 'animatic' }, el('span', { class: 'spin' }), state.busy.animatic === true ? 'Recording the animatic in real time…' : state.busy.animatic));
   if (!shot) return out;
   out.push(el('h3', {}, `Prompt · ${shot.id}`, el('span', { class: 'aside', text: 'built from the plan, not written by AI' })));
   out.push(el('div', { class: 'chips' }, ...[['generic', 'Any video model'], ['image', 'Restyle a still'], ['flow', 'Frames to video'], ['wan', 'Wan 2.2 VACE']].map(([k, t]) => el('button', { class: 'chip', 'aria-pressed': cf.tool === k ? 'true' : 'false', onclick: () => { cf.tool = k; renderInspector(); } }, t))));

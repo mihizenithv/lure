@@ -21,14 +21,23 @@ Everything is in `dable/`. All of it runs offline except the Claude calls.
 | Part | File | What it does | Verified |
 |---|---|---|---|
 | Geometry + camera solver | `blender/dable_bridge.py` (pure-Python half) | Shot size → frame height; elevation / camera-height levels; azimuth; lens; places the subject's eyes on the screen point you set; two-shot, over-the-shoulder (OTS), point-of-view (POV) and insert shots; 14 camera moves; light rig from mood + key direction | `tests/test_parity.py` |
-| Same solver in the browser | `web/solver.js` | A line-for-line port, so the viewfinder and Blender frame the same shot | **95 shots, 0 mismatches** with Python, including the eyes-land-on-the-screen-point check |
+| Same solver in the browser | `web/solver.js` | A line-for-line port, so the viewfinder and Blender frame the same shot | **103 shots, 0 mismatches** (95 in PR #1) with Python, including the eyes-land-on-the-screen-point check |
 | Blender bridge | `blender/dable_bridge.py` | Add-on and CLI. Builds the greybox set and mannequins, one camera per shot bound to timeline markers (a playable animatic), keyframed moves and the light rig. Renders beauty, depth, lines (Freestyle), mask and normal passes | Run with bpy 5.3.1 (Cycles, CPU) |
 | Real models over the greybox | same, `asset` field | Imports `.glb/.gltf/.fbx/.obj/.ply/.stl/.usd`, or downloads Poly Haven glTF by id. Fits it to the greybox box and sets it on the floor. Falls back to the greybox and says why | Test GLB placed exactly; Poly Haven code path **untested here** (host blocked) |
-| Web desk (artifact) | `web/index.html`, `app.js`, `dable.css` | Stages Story · World · Blocking · Camera · Light · Deliver | `tests/test_web.mjs`, 19 checks pass |
+| Web desk (artifact) | `web/index.html`, `app.js`, `dable.css` | Stages Story · World · Blocking · Camera · Light · Deliver | `tests/test_web.mjs`, 28 checks pass (prototype 2) |
 | Blender kit export | Deliver → "Blender kit" | A zip with `dable_scene.py` (bridge plus your plan embedded), `packet.json`, `prompts.md`, `camera_report.md` and `README.txt` | Kit exported from the browser, then built and rendered with bpy. **Blender's line pass lands exactly on the browser silhouette** |
 
 | Camera report | Camera stage, Light stage, Deliver → "Camera report", `camera_report.md` in the kit | Per shot: frame range and timecode, lens with horizontal × vertical view angle, camera and aim-point position, height, pan/tilt/roll, height relative to the aim point, frame height at the subject, focus range (near/far/hyperfocal, CoC 0.03 mm) when depth of field is on, move distance, speed, pan, tilt and zoom. Light rig positions, watts, sizes, key:fill ratio, colour temperatures. Every number comes from the solver | Browser test checks every field and the kit file |
 | Google and web search | References and model panels | Claude web search (cites what it read) plus one-click Google routes: Google Images, `site:` searches of shot.cafe / FilmGrab / Eyecannndy, cinematography breakdowns, YouTube breakdowns; for props, Sketchfab downloadable, Poly Haven, BlenderKit, Google "free glb/fbx/blend", and a product-photo search to feed image-to-3D; for characters, look and pose references. Drag any picture from Google Images into the pin box to keep it or to match its camera | Routes built and tested; Google itself opens in a new tab (the artifact's security policy blocks embedding outside images or calling Google from the page) |
+
+**Prototype 2** ([`PROTOTYPE_2.md`](PROTOTYPE_2.md)) adds:
+- characters that walk during a shot (`blocking`);
+- `follow` and `pan_with` camera moves that keep the subject on its screen point every frame;
+- frame-exact in-between frames, with parity checked at t = 0.25, 0.5, 0.75 (now **103 shots, 0 mismatches**);
+- a Blender → Dable round trip: hand-placed cameras come back as locked `camera_override`, and moved props and people come back as new marks;
+- a storyboard sheet and a real-time animatic (.webm).
+
+Tests: `tests/test_blender.py` (13 checks, bpy 5.3.1) and `tests/test_web.mjs` (28 checks).
 
 **Published app:** https://claude.ai/artifact/PX7MunsTJxepQuq2LR8bi6 (private to you).
 
@@ -175,6 +184,7 @@ Don't build on it.
   - Blender versions other than 5.3;
   - EEVEE renders (this container has no GPU; Cycles CPU was used).
 - **Mannequins are previz.** Final characters come from Mixamo/AccuRIG rigs posed to the same marks. The bridge does not yet retarget Mixamo animation onto marks.
+- **Walking is a slide.** Prototype 2 moves a mannequin from mark to end mark with eased speed and no walk cycle. Walks are straight lines, one per shot; where a character ends does not carry into the next shot. The light rig stays where the shot starts.
 - **Web search results** are Claude's; the page shows the sources and only links `https://` URLs. Pictures from Google Images must be dropped or pasted in: the artifact frame cannot load remote images.
 - **Conform needs both points.** The `ffmpeg` line is exact without rotation; with rotation, use the in-browser export.
 - **Pinned pictures** live for the session; the plan, answers, references and locks are saved.

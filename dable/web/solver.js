@@ -280,11 +280,47 @@
     return [1, sy];
   }
 
-  function solveShot(shot, packet) {
+  // ---- time: cast blocking and the one ease curve ----------------------------
+  function ease(t) { t = clamp(+t, 0, 1); return t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) ** 2) / 2; }
+  function pad3(v, d) { const a = (Array.isArray(v) ? v : d).slice(0, 3).map(Number); while (a.length < 3) a.push(0); return a; }
+  function blockingFor(shot, cid) { for (const b of (shot && shot.blocking) || []) if (b && typeof b === 'object' && b.char === cid) return b; return null; }
+  function characterAt(ch, shot, t) {
+    const b = blockingFor(shot, ch.id);
+    if (!b) return ch;
+    const p0 = pad3(b.from || ch.position, [0, 0, 0]), p1 = pad3(b.to || p0, p0);
+    const f0 = +(b.from_facing ?? ch.facing ?? 90), f1 = +(b.facing ?? f0);
+    let d = f1 - f0; while (d > 180) d -= 360; while (d < -180) d += 360;
+    const e = ease(t);
+    return Object.assign({}, ch, { position: p0.map((v, i) => v + (p1[i] - v) * e), facing: f0 + d * e });
+  }
+  function packetAt(packet, shot, t) {
+    if (!(shot && shot.blocking && shot.blocking.length)) return packet;
+    const w = Object.assign({}, packet.world || {});
+    w.characters = (w.characters || []).map(c => characterAt(c, shot, t));
+    return Object.assign({}, packet, { world: w });
+  }
+  function anglesFromQuaternion(q) {
+    let [w, x, y, z] = q.map(Number); const n = Math.hypot(w, x, y, z) || 1; w /= n; x /= n; y /= n; z /= n;
+    const right = [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)];
+    const back = [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)];
+    const fwd = mul(back, -1);
+    const yaw = deg(Math.atan2(fwd[1], fwd[0])), pitch = deg(Math.asin(clamp(fwd[2], -1, 1)));
+    const r0 = [Math.sin(rad(yaw)), -Math.cos(rad(yaw)), 0], u0 = cross(r0, fwd);
+    return [yaw, pitch, deg(Math.atan2(dot(right, u0), dot(right, r0)))];
+  }
+  function override(shot) {
+    const o = shot.camera_override;
+    if (!o || typeof o !== 'object' || !Array.isArray(o.position) || !Array.isArray(o.quaternion)) return null;
+    const pos = o.position.slice(0, 3).map(Number), q = o.quaternion.slice(0, 4).map(Number), lens = +(o.lens ?? shot.lens ?? 35);
+    if (pos.length !== 3 || q.length !== 4 || ![...pos, ...q, lens].every(Number.isFinite)) return null;
+    const [yaw, pitch, roll] = anglesFromQuaternion(q);
+    return { position: pos, yaw, pitch, roll, lens };
+  }
+
+  function targetFrame(shot, packet) {
     const world = packet.world || {}, chars = world.characters || [], objs = world.objects || [];
     const aspect = aspectOf(packet);
     const kind = shot.framing || 'single', size = shot.size || 'MS';
-    const lens = +(shot.lens ?? 35), roll = +(shot.dutch ?? 0), az = +(shot.azimuth ?? 0);
     const subj = find(chars, shot.subject) || (chars[0] || null);
     const other = find(chars, shot.subject2);
     const spec = SIZES[size] || SIZES.MS;
@@ -313,6 +349,19 @@
       const side = +(shot.side ?? 1) >= 0 ? 1 : -1;
       facing = line + 90 * side;
     }
+
+    return [target, H, syDefault, facing];
+  }
+
+  function solveShot(shot, full) {
+    const packet = packetAt(full, shot, 0);
+    const world = packet.world || {}, chars = world.characters || [];
+    const aspect = aspectOf(packet);
+    const kind = shot.framing || 'single';
+    const lens = +(shot.lens ?? 35), roll = +(shot.dutch ?? 0), az = +(shot.azimuth ?? 0);
+    const subj = find(chars, shot.subject) || (chars[0] || null);
+    const other = find(chars, shot.subject2);
+    let [target, H, syDefault, facing] = targetFrame(shot, packet);
 
     let screen = Array.isArray(shot.screen) && shot.screen.length === 2 ? shot.screen.slice() : null;
     if (!screen) {
@@ -361,12 +410,25 @@
       cam.position = pos;
     }
 
-    aim(cam, target, screen, aspect);
-    const start = finish(cam, aspect);
+    let camUsed = cam;
+    const ov = override(shot);
+    if (ov) {
+      camUsed = ov;
+      const pr = project(target, ov, aspect);
+      screen = pr ? [r5(pr[0], 5), r5(pr[1], 5)] : [0.5, 0.5];
+      dist = len(sub(target, ov.position));
+    } else aim(cam, target, screen, aspect);
+    const start = finish(camUsed, aspect);
     Object.assign(start, { target, screen, frame_height: H, distance: dist });
-    const end = solveMove(shot, cam, target, screen, aspect, dist, H);
-    return { start, end, aspect };
+    const mv = shot.move || {}, mtype = typeof mv === 'object' ? (mv.type || 'static') : String(mv);
+    const out = { start, end: null, aspect };
+    if (TRACKS.includes(mtype)) {
+      out.track = { type: mtype, target0: target, target1: targetFrame(shot, packetAt(full, shot, 1))[0] };
+      out.end = cameraAt(out, 1, shot, full);
+    } else out.end = solveMove(shot, camUsed, target, screen, aspect, dist, H);
+    return out;
   }
+  const TRACKS = ['follow', 'pan_with'];
 
   function finish(cam, aspect) {
     const q = cameraQuaternion(cam.yaw, cam.pitch, cam.roll);
@@ -410,17 +472,24 @@
 
   function solvePacket(packet) { for (const s of packet.shots || []) s.camera = solveShot(s, packet); return packet; }
 
-  // Pose a camera mid-move (t in 0..1) by blending the solved ends.
-  function cameraAt(solved, t) {
-    const a = solved.start, b = solved.end;
+  // Pose a camera at time t (0..1) of a shot. Tracking moves re-aim at the
+  // walking subject every frame; other moves blend start to end on ease(t).
+  function cameraAt(solved, t, shot, packet) {
+    const a = solved.start, b = solved.end, tr = solved.track;
+    if (tr && shot && packet && t > 0) {
+      const target = targetFrame(shot, packetAt(packet, shot, t))[0];
+      const cam = { position: a.position.slice(), yaw: a.yaw, pitch: a.pitch, roll: a.roll, lens: a.lens };
+      if (tr.type === 'follow') cam.position = add(cam.position, sub(target, tr.target0));
+      aim(cam, target, a.screen, solved.aspect);
+      return finish(cam, solved.aspect);
+    }
     if (!b || t <= 0) return a;
-    const e = t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) ** 2) / 2; // ease in-out
-    const lerp = (x, y) => x + (y - x) * e;
+    const e = ease(t), lerp = (x, y) => x + (y - x) * e;
     let dy = b.yaw - a.yaw; while (dy > 180) dy -= 360; while (dy < -180) dy += 360;
-    return {
+    return finish({
       position: a.position.map((c, i) => lerp(c, b.position[i])), yaw: a.yaw + dy * e,
       pitch: lerp(a.pitch, b.pitch), roll: lerp(a.roll, b.roll), lens: lerp(a.lens, b.lens),
-    };
+    }, solved.aspect);
   }
 
   // ---- light --------------------------------------------------------------
@@ -476,6 +545,7 @@
     REF_H, EYE_FRAC, SENSOR_W, SIZES, ELEVATIONS, LEVELS, LENSES, ASPECTS, POSES, KINDS, MOODS, TIME_OF_DAY,
     rotZ, fovTangents, lensForVtan, cameraBasis, project, aim, cameraQuaternion, characterJoints, characterParts,
     eyePoint, bodyCenter, objectParts, objectCenter, aspectOf, frameHeight, solveShot, solvePacket, cameraAt,
+    ease, characterAt, packetAt, blockingFor, anglesFromQuaternion, targetFrame, TRACKS,
     kelvinRgb, lightRig, shotFrames, vec: { add, sub, mul, dot, len, norm, cross, rad, deg, clamp },
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = Dable;
